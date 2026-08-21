@@ -82,6 +82,18 @@ pub fn run() -> i32 {
             // one meant to be shared: `ext_foreign_toplevel_list_v1` says so in
             // as many words, and elsewhere it is the window id the system uses.
             Some(command) => {
+                // Let the menu finish closing before anything is grabbed. The
+                // capture runs in a fresh process precisely so shotr is not in
+                // its own shot, and the menu it was chosen from is just as much
+                // shotr on screen — it was landing in the corner of every
+                // capture taken from the tray.
+                //
+                // Only the entries that shoot wait, so a hotkey or a command
+                // line — which have no menu to close — are as immediate as
+                // they ever were.
+                if command.captures() {
+                    std::thread::sleep(MENU_FADE);
+                }
                 spawn_shot(&command.args());
             }
             None => {
@@ -110,6 +122,14 @@ pub fn run() -> i32 {
 /// Launch a shotr process. Detached: the daemon must not block on it, and it
 /// outliving or predeceasing us is fine either way. The handle comes back only
 /// so a window that should be unique can be checked for.
+/// How long a menu takes to get out of the way.
+///
+/// Plasma animates its menus at `AnimationDurationFactor` (unset here, so 1.0)
+/// against a long duration of about 200ms. This is that plus margin, and it is
+/// the whole reason the shot no longer has a menu in the corner. Longer would
+/// make every tray capture feel slow; shorter caught the fade.
+const MENU_FADE: std::time::Duration = std::time::Duration::from_millis(300);
+
 fn spawn_shot(args: &[String]) -> Option<std::process::Child> {
     let exe = match std::env::current_exe() {
         Ok(p) => p,

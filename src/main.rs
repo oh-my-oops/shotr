@@ -100,7 +100,12 @@ fn copy_beautified(shot: &image::RgbaImage) {
     let out = render::beautify(shot, &Style::load());
     let mut clipboard = arboard::Clipboard::new().ok();
     match export::copy(&out, &mut clipboard) {
-        Ok(()) => notify::show(t("Copied to the clipboard")),
+        Ok(()) => {
+            // Nothing else runs after this: `main` returns and the process
+            // ends, taking the X11 selection with it unless we serve it.
+            notify::show(t("Copied to the clipboard"));
+            export::hold_last();
+        }
         Err(e) => {
             eprintln!("Could not reach the clipboard: {e}");
             notify::show(t("Cannot reach the clipboard"));
@@ -134,7 +139,7 @@ fn screen_shot(full: bool, _monitor: Option<usize>) -> Option<(Start, Vec<captur
     // single screen, so `--monitor N` picks the starting view, not a narrower
     // capture — and switching later never re-shoots.
     match capture::capture_desktop() {
-        Ok((shot, views)) => {
+        Ok((shot, views, _map)) => {
             let start = if full {
                 Start::Editor(shot)
             } else {
@@ -170,7 +175,7 @@ fn screen_shot(full: bool, monitor: Option<usize>) -> Option<(Start, Vec<capture
         };
     }
     match capture::capture_desktop() {
-        Ok((shot, views)) => Some((Start::Editor(shot), views)),
+        Ok((shot, views, _map)) => Some((Start::Editor(shot), views)),
         Err(e) => {
             eprintln!("Capture failed: {e}");
             None
@@ -225,6 +230,9 @@ fn main() -> eframe::Result {
             return Ok(());
         }
     };
+
+    // Straight into pointing at windows, rather than dragging a region first.
+    let pick_window = has("--pick-window");
 
     // Before the daemon branch below, because `--copy` names no window and
     // would otherwise fall through it and start the tray — the silent nothing
@@ -364,16 +372,23 @@ fn main() -> eframe::Result {
     }
     .with_icon(shotr::app::window_icon());
 
-    eframe::run_native(
+    let outcome = eframe::run_native(
         "shotr",
         shotr::app::native_options(viewport),
         Box::new(move |cc| {
             let mut app = ShotrApp::new(cc, start, source, views.clone());
             app.copy_on_finish = copy_on_finish;
             app.pin_on_finish = pin_on_finish;
+            if pick_window {
+                app.pick_mode = shotr::app::PickMode::Window;
+            }
             Ok(Box::new(app))
         }),
-    )
+    );
+    // After the window is gone, not before: on X11 the clipboard belongs to
+    // whoever is still running, and everything that copies here then exits.
+    export::hold_last();
+    outcome
 }
 
 #[cfg(test)]

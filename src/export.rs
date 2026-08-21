@@ -1,9 +1,16 @@
 //! Saving and clipboard.
 //!
-//! Clipboard note: on Wayland `arboard` delegates to `wl-clipboard-rs` with
-//! `foreground(false)`, which forks a helper process to serve the selection.
-//! The copied image therefore survives our own exit, so "copy and close" is
-//! safe here.
+//! Clipboard note, and it is not uniform. Both X11 and Wayland make the
+//! copying process the *owner* of the selection: it has to stay alive and
+//! answer requests, and when it exits the clipboard is empty again. Every copy
+//! shotr makes is followed by the process exiting, so this matters.
+//!
+//! On Wayland `arboard` delegates to `wl-clipboard-rs` with `foreground(false)`,
+//! which forks a helper to serve it, and the copy survives our exit for free.
+//! **On X11 there is no such fork.** Measured on Plasma X11: `--capture --full
+//! --copy` on a 3440x1440 desktop left the clipboard holding the 1753x1149
+//! image that was there before — the copy simply never landed, with no error
+//! anywhere. `hold_last` is what closes that gap.
 
 use crate::i18n::t;
 
@@ -175,7 +182,57 @@ pub fn copy(img: &RgbaImage, clipboard: &mut Option<arboard::Clipboard>) -> Resu
         height: img.height() as usize,
         bytes: std::borrow::Cow::Borrowed(img.as_raw()),
     };
-    cb.set_image(data).map_err(|e| e.to_string())
+    cb.set_image(data).map_err(|e| e.to_string())?;
+    *last_copied() = Some(img.clone());
+    Ok(())
+}
+
+/// The last image this process put on the clipboard.
+///
+/// Process-wide by nature, for the same reason [`crate::i18n`] keeps the
+/// language in a global: there is one clipboard and one process, and threading
+/// a handle from `main` down through every copy path would add a parameter
+/// everywhere to say something that is true of the whole program.
+fn last_copied() -> std::sync::MutexGuard<'static, Option<RgbaImage>> {
+    static LAST: std::sync::Mutex<Option<RgbaImage>> = std::sync::Mutex::new(None);
+    // A poisoned lock here would mean a panic mid-copy; the clipboard is not
+    // worth taking the process down a second time over.
+    LAST.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Keep serving the last copy after the window has gone.
+///
+/// Called on the way out of `main`, because the selection dies with the process
+/// and every copy shotr makes is followed by one exiting.
+///
+/// Bounded rather than [`arboard::SetExtLinux::wait`]'s "until someone else
+/// copies". Unbounded is what wl-clipboard's helper does and it is the more
+/// faithful answer, but that helper is a few kilobytes where this is the whole
+/// editor: on a session where nothing else ever copies, it would sit resident
+/// until logout holding the shot. Past the deadline the clipboard goes empty,
+/// which is the same as today and no worse.
+pub fn hold_last() {
+    // Wayland already forked a helper inside `set_image`, so waiting here would
+    // only block a process that has nothing left to do.
+    #[cfg(target_os = "linux")]
+    if !crate::winlist::on_wayland()
+        && let Some(img) = last_copied().take()
+    {
+        use arboard::SetExtLinux;
+        const HOLD: std::time::Duration = std::time::Duration::from_secs(180);
+        let Ok(mut cb) = arboard::Clipboard::new() else {
+            return;
+        };
+        let data = arboard::ImageData {
+            width: img.width() as usize,
+            height: img.height() as usize,
+            bytes: std::borrow::Cow::Borrowed(img.as_raw()),
+        };
+        let _ = cb
+            .set()
+            .wait_until(std::time::Instant::now() + HOLD)
+            .image(data);
+    }
 }
 
 #[cfg(test)]

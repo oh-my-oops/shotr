@@ -55,7 +55,8 @@ src/
     mod.rs          capture façade, multi-monitor stitching        (all platforms)
     xcap.rs           └─ xcap monitors                             (Linux/Windows)
     macos.rs          └─ /usr/sbin/screencapture                   (macOS only)
-  winlist.rs        window listing/capture façade                  (all platforms)
+  winlist.rs        window listing/capture façade; picks its Linux backend
+                    at run time, not at compile time        (all platforms)
   wl_windows.rs       └─ Wayland toplevel protocols                (Linux only)
   tray/
     mod.rs          tray façade, the command set, and its arguments
@@ -125,9 +126,10 @@ picker becomes the editor without the window being recreated. And
 back on there puts a system titlebar above the card's own.
 
 The third setting is `clear_color`, and it is the one that is *not* uniform:
-transparent for the editor, `panel_fill` for the fullscreen picker. A
-transparent clear under the picker is a hole straight through to the desktop
-being selected on, anywhere the shot does not reach.
+transparent for the editor, and `panel_fill` for the fullscreen picker — but
+only once the picker has frozen. A transparent clear under a frozen picker is a
+hole straight through to the desktop being selected on, anywhere the shot does
+not reach. Before it freezes that hole is the entire point; see below.
 
 Preferences pays the same three costs, in `prefs_ui/shell.rs`, and it is a
 *different* card: shorter than the body it sits beside and hanging off the
@@ -136,6 +138,56 @@ overlaps it. The two are not one widget with a parameter. What they do share is
 `theme::card_surface` and `app::shell::resize_bands` — the second takes which
 edges to leave alone, because in both windows a card is sitting on one and wants
 the clicks. Preferences gives up west resizing entirely for that reason.
+
+**A transparent window is composited away, so shotr does not have to be gone
+to stay out of its own shot.** Measured on Plasma X11: with the picker up and
+painting nothing, a capture taken by another process comes back as the plain
+desktop — panel, windows and all — with no trace of the picker. That is what
+lets `shoot_under_the_picker` take the real shot when the pointer goes down
+rather than when the picker opened.
+
+It is worth a second capture because the first one races things that are still
+leaving the screen. The tray menu the capture was chosen from was landing in the
+corner of every shot, faded but present, and no delay answers that honestly — it
+is a guess against an animation whose duration the user can change in System
+Settings. `daemon::MENU_FADE` is still there for `--full` from the menu, which
+has no later moment to shoot at; the region picker no longer needs it.
+
+Two guards. `picker_live` false means the picker is *painting the still*, and
+capturing then would capture our own painting. And it is X11 only: the same
+reasoning should hold wherever a transparent window is composited away, but it
+has only been measured there, and being wrong means handing the user a
+screenshot of shotr.
+
+**The picker stays live until the pointer goes down, and only then freezes.**
+Capture still happens before any window opens — that has not changed and cannot,
+since a Wayland client cannot hide its own window. What changed is *when the
+shot is painted*: until the user presses, nothing is drawn but the hint line and
+the window is transparent, so the desktop underneath is the real, moving one.
+`ShotrApp::frozen` flips on press and back on a release that selected nothing,
+so a stray click does not leave the screen stopped with nothing to show for it.
+
+The trap is that showing through is only honest when the capture lines up 1:1
+with what is behind the window, which `canvas::live_lines_up` is the single test
+for. On several monitors the stitched desktop is wider than the screen the
+picker sits on, so it is shrunk and letterboxed — and then the pixels under the
+pointer are *not* the pixels that would be cropped. There the still goes up
+immediately and shotr behaves exactly as it always did. Getting this wrong does
+not look like a bug: the picker looks better than ever and hands back the wrong
+rectangle.
+
+`picker_live` is a field rather than a computation because `App::clear_color` is
+asked before the frame is laid out. It therefore trails by one frame, and starts
+`true` for a picker: beginning opaque would flash a panel-grey screen before
+turning transparent.
+
+The desktop's own overlay — `org.freedesktop.portal.Screenshot` with
+`interactive: true` — was built and measured first, since it is what macOS does
+with `screencapture -i`. It works: COSMIC implements it, `zbus` is already in the
+Linux tree through `ksni`, and the compositor's overlay covers the panel. It was
+set aside on judgement, not on a technical wall — the portal hands back a
+finished image rather than a rectangle, which costs "Back to selection" and
+per-monitor slicing. Start there if this is ever reopened.
 
 **There is no z-order between egui panels, so the overhang cannot be panels.**
 A `SidePanel` cannot overlap a `CentralPanel`, and the whole design is a card
@@ -276,9 +328,35 @@ way to change it: a source dropdown there re-opens a question already answered.
 from an entry to a `shotr …` invocation, so a new variant that forgets one fails a
 test rather than silently launching the daemon.
 
-macOS is the exception for windows only: its entry runs `screencapture -i -W` and
-lets Apple's overlay name them, because a menu of windows there would ask the same
-question twice.
+The exception is windows, and it is no longer macOS's alone. Wherever the picker
+can *point* at them — macOS through `screencapture -i -W`, X11 through
+`WindowEntry::bounds` — the tray offers a single "Capture a window…" and the
+choosing happens on the screen itself, because a menu of titles there asks the
+same question twice and answers it worse: you would be reading names for windows
+you can see. Wayland reports no geometry, so it keeps the submenu.
+
+`tray::Command::PickWindow` is that entry, and it is distinct from
+`CaptureWindow(id)`: one opens the picker already pointing at windows, the other
+captures a window already chosen. Windows still lists, only because the hover
+path has never been run there — the geometry comes from the same xcap call, so
+it should work, but "should" is not what this file is for.
+
+**Plasma draws a submenu arrow *inside* the row, so the widest submenu wears its
+own arrow.** The panel sizes the popup to its longest label and leaves a margin
+past the arrow, but reserves nothing for the arrow itself. Measured on Plasma
+6/X11 by opening the real menu with `xdotool` and counting ink columns: 1px
+between the last letter of "Capture a whole screen" and the chevron, while the
+short "Help" submenu two rows down had the width of the popup to spare. It bites
+only the widest item, which is why shortening the label does not fix it — the
+arrow follows whichever submenu ends up longest. dbusmenu carries no width to
+set and no arrow metric to read, so `sni::with_arrow_room` pads the label and a
+test reads this file to catch a `SubMenu` added without it. An em quad, not
+spaces: trailing ASCII whitespace is invisible to the next reader and the first
+thing an editor strips. The same padding measured 15px of clearance afterwards.
+
+Only Plasma needs it, so only `sni.rs` does it. AppKit and Win32 reserve the
+arrow's width themselves, and padding `native.rs` would only make those menus
+needlessly wide.
 
 **`xcap::Window::all()` is not a list of windows.** On Windows it is worth
 filtering — `winlist::worth_offering` drops our own window and anything the size
@@ -386,10 +464,45 @@ a bigger canvas (6880×5218 against 4529×3778 on that machine), and `desktop_fu
 is held for the whole session. A uniform-scale desktop resamples nothing, which is
 what keeps Linux and Windows byte-identical; there is a test for exactly that.
 
-**`xcap::Window::all()` returns nothing on Wayland.** It works on Windows.
-`winlist` picks the implementation: `wl_windows` speaks
+**Pointing at a window needs geometry, and only some platforms give it.**
+`screencapture -i -W` lights up whatever the pointer is over, and shotr does the
+same wherever `WindowEntry::bounds` is filled in — X11 and Windows, through
+xcap. Wayland leaves it `None` and falls back to a list of titles, which is not
+a shortcut taken: `ext_foreign_toplevel_list_v1` lets a client *name* a window
+and *copy* it, never locate it, so there is no rectangle to point at.
+
+Two things that looked like the feature working and were not. `xcap::Window::all()`
+documents no ordering, and the first version took the last match under the
+pointer as the topmost — on Plasma that was the desktop containment, a
+screen-sized rectangle sitting over every real window, so the whole screen lit
+up whatever you pointed at. The list is sorted by `z` now. And that same desktop
+window has to be filtered out by *process name*, which is the one rule here that
+cannot be geometric: a shell's desktop covers a whole monitor and so does any
+maximised window, and nothing about their size or position tells them apart.
+
+`capture::DesktopMap` is what puts a reported rectangle on the stitched desktop.
+Windows are reported in the same units monitors are, so they need the same
+shared scale and the same shift to the origin — skip either and the highlight
+lands somewhere plausible but wrong, which reads as a compositor fault rather
+than a coordinate one.
+
+**`xcap::Window::all()` returns nothing on Wayland.** It works on Windows, and
+it works on X11 — its Linux window path is XCB underneath. So on Linux the
+backend cannot be a `cfg`: one binary serves both display servers, and
+`winlist::on_wayland` decides when the program runs. `wl_windows` speaks
 `ext_foreign_toplevel_list_v1` and `ext_image_copy_capture_v1` directly, and macOS
 hands the whole question to `screencapture -i -W`.
+
+Getting that wrong is silent. `wl_windows::list` returns an empty `Vec` when it
+cannot reach a compositor, so on Plasma X11 the tray offered "(no windows could
+be read)", window capture was simply gone, and nothing appeared on stderr. The
+menu can be read back over D-Bus without clicking anything, which is how this
+was confirmed both before and after:
+
+```bash
+gdbus call --session --dest :1.NNN --object-path /MenuBar \
+  --method com.canonical.dbusmenu.GetLayout 0 3 "['label']"
+```
 
 **`ocrs` cannot produce Vietnamese.** Its recognition model has a fixed ASCII
 alphabet — no `ă â đ ê ô ơ ư`, no tone marks — so it is not merely worse at
@@ -882,8 +995,8 @@ GPLv2 direction — is a licensing decision, not a routine `cargo add`.
 |---|---|---|---|
 | Region picker | shotr's own, over a pre-shot | shotr's own | `screencapture -i` |
 | Screen capture | xcap | xcap | `screencapture -D N` |
-| Window capture | Wayland protocols | xcap | `screencapture -i -W` |
-| Window list in tray | yes | yes | no — the overlay lists them |
+| Window capture | Wayland protocols, or xcap on X11 | xcap | `screencapture -i -W` |
+| Window list in tray | only on Wayland; X11 points instead | yes | no — the overlay lists them |
 | Tray daemon | ksni (SNI over D-Bus) | tray-icon on winit | tray-icon on winit |
 | Single instance | unix socket | named pipe | unix socket |
 | Editor window controls | drawn: — ▢ ✕, right of the strip | same | Apple's lights, left of the strip |

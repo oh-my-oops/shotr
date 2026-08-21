@@ -90,7 +90,7 @@ pub(crate) enum Mode {
 
 /// How the Select screen interprets the pointer.
 #[derive(Clone, Copy, PartialEq)]
-pub(crate) enum PickMode {
+pub enum PickMode {
     Region,
     Window,
 }
@@ -213,7 +213,7 @@ pub struct ShotrApp {
 
     // Selection.
     pub(crate) mode: Mode,
-    pub(crate) pick_mode: PickMode,
+    pub pick_mode: PickMode,
     pub(crate) sel_start: Option<egui::Pos2>,
     pub(crate) sel_rect: Option<egui::Rect>,
     pub(crate) crop_px: Option<[u32; 4]>,
@@ -229,6 +229,9 @@ pub struct ShotrApp {
     pub(crate) desktop_full: RgbaImage,
     /// Where each monitor sits inside [`Self::desktop_full`].
     pub(crate) monitor_views: Vec<crate::capture::MonitorView>,
+    /// How a rectangle the platform reports lands inside [`Self::desktop_full`].
+    /// The window picker needs it to draw a box round what the pointer is over.
+    pub(crate) desktop_map: crate::capture::DesktopMap,
 
     // Capture flow (X11 only): hide the window, then shoot at `pending_capture`.
     pub(crate) pending_capture: Option<f64>,
@@ -327,6 +330,18 @@ pub struct ShotrApp {
 
     /// True while the window covers the screen for region picking.
     pub(crate) picking_fullscreen: bool,
+    /// Whether the picker has stopped the world. False until the pointer goes
+    /// down, so the screen stays live while the user is still looking.
+    pub(crate) frozen: bool,
+    /// Whether the picker is currently showing the desktop through a
+    /// transparent window rather than painting the shot.
+    ///
+    /// A field rather than a computation because [`eframe::App::clear_color`]
+    /// is asked before the frame is drawn and has no access to the layout that
+    /// decides it. It therefore trails the truth by one frame, which is why it
+    /// starts optimistic: a picker that began opaque would flash a panel-grey
+    /// screen before turning transparent.
+    pub(crate) picker_live: bool,
     /// Opened from the tray with no capture behind it, so the Select screen is
     /// a hub rather than a region picker.
     pub(crate) hub: bool,
@@ -417,6 +432,7 @@ impl ShotrApp {
             source,
             desktop_full: placeholder.clone(),
             monitor_views: views,
+            desktop_map: crate::capture::DesktopMap::default(),
             pending_capture: None,
             prev_style: style.clone(),
             style,
@@ -475,6 +491,8 @@ impl ShotrApp {
             status: String::new(),
             clipboard: arboard::Clipboard::new().ok(),
             picking_fullscreen: matches!(start, Start::Picker(_)),
+            frozen: false,
+            picker_live: matches!(start, Start::Picker(_)),
             hub: matches!(start, Start::History),
             copy_on_finish: false,
             pin_on_finish: false,
@@ -561,21 +579,22 @@ impl ShotrApp {
         self.desktop_full = shot;
         self.apply_source();
         self.mode = Mode::Select;
-        self.status = t("Drag to select a region. Space switches to picking a window.").into();
+        self.status = t("Drag to select a region. Hold Space to move it, tap Space to pick a window.").into();
     }
 
     fn do_capture(&mut self) {
         // Enumerate windows while we are still hidden, so shotr is not in the list.
         self.windows = crate::winlist::list();
         match crate::capture::capture_desktop() {
-            Ok((image, views)) => {
+            Ok((image, views, map)) => {
+                self.desktop_map = map;
                 self.desktop_full = image;
                 self.monitor_views = views;
                 self.apply_source();
                 self.mode = Mode::Select;
                 self.status = match self.pick_mode {
                     PickMode::Region => {
-                        t("Drag to select a region. Space switches to picking a window.").into()
+                        t("Drag to select a region. Hold Space to move it, tap Space to pick a window.").into()
                     }
                     PickMode::Window => t("Click a window in the list.").into(),
                 };
@@ -587,6 +606,50 @@ impl ShotrApp {
     /// Point the picker at the whole desktop or at one monitor, by cutting the
     /// snapshot already in hand. No capture happens here — that is the entire
     /// point: the user asked for a shot once, and this is that shot.
+    /// Re-take the shot at the instant the user commits, from underneath the
+    /// picker's own window.
+    ///
+    /// Measured on Plasma X11: with the picker up and painting nothing, a
+    /// capture taken by another process comes back as the plain desktop —
+    /// panel, windows and all — with no trace of the picker. A transparent
+    /// window contributes nothing to what the compositor hands over, so shotr
+    /// does not have to be gone to stay out of its own shot; it only has to be
+    /// invisible.
+    ///
+    /// That is worth a second capture because the first one races things that
+    /// are still leaving the screen. The tray menu the capture was chosen from
+    /// was landing in the corner of every shot, faded but there, and no delay
+    /// answers that honestly — it is a guess against an animation whose length
+    /// the user can change. Taking the shot when the pointer goes down removes
+    /// the race instead of shortening it, and it makes the frozen image show
+    /// exactly what was on screen at the moment it froze.
+    ///
+    /// Two guards, both load-bearing. `picker_live` false means the picker is
+    /// *painting the still* — capturing then would capture our own painting.
+    /// And this is X11 only: the same reasoning should hold wherever a
+    /// transparent window is composited away, but it has only been measured
+    /// here, and being wrong means handing the user a shot of shotr.
+    fn shoot_under_the_picker(&mut self) {
+        #[cfg(target_os = "linux")]
+        if self.picker_live && !crate::winlist::on_wayland() {
+            match crate::capture::capture_desktop() {
+                Ok((image, views, map)) => {
+                    self.desktop_map = map;
+                    self.desktop_full = image;
+                    self.monitor_views = views;
+                    // Safe here only because nothing has been selected yet:
+                    // this runs on the frame the button goes down, and
+                    // `apply_source` clears the selection it would otherwise
+                    // be dragging.
+                    self.apply_source();
+                }
+                // The shot taken when the picker opened is still there, so
+                // there is nothing for the user to do about this.
+                Err(e) => eprintln!("Could not re-take the shot on press: {e}"),
+            }
+        }
+    }
+
     pub(crate) fn apply_source(&mut self) {
         let rect = match self.source {
             Source::All => None,
@@ -1089,7 +1152,7 @@ impl ShotrApp {
         let out = self.full_render();
         match export::copy(&out, &mut self.clipboard) {
             Ok(()) => self.status = t("Copied to the clipboard").into(),
-            Err(e) => self.status = format!("Clipboard lỗi: {e}"),
+            Err(e) => self.status = tf("Clipboard error: {e}", &[("e", &e)]),
         }
     }
 
@@ -1113,7 +1176,7 @@ impl ShotrApp {
         match export::copy(&out, &mut self.clipboard) {
             Ok(()) if boxes.is_empty() => self.status = t("Copied the shot as captured").into(),
             Ok(()) => self.status = t("Copied the shot as captured, still redacted").into(),
-            Err(e) => self.status = format!("Clipboard lỗi: {e}"),
+            Err(e) => self.status = tf("Clipboard error: {e}", &[("e", &e)]),
         }
     }
 
@@ -1141,7 +1204,7 @@ impl ShotrApp {
         match self.clipboard.as_mut() {
             Some(cb) => match cb.set_text(text) {
                 Ok(()) => self.status = tf("{chars} characters copied", &[("chars", &chars.to_string())]),
-                Err(e) => self.status = format!("Clipboard lỗi: {e}"),
+                Err(e) => self.status = tf("Clipboard error: {e}", &[("e", &e.to_string())]),
             },
             None => self.status = t("Cannot reach the clipboard").into(),
         }
@@ -1356,11 +1419,15 @@ impl eframe::App for ShotrApp {
     /// The editor window is transparent, so the frame it draws for itself can
     /// have rounded corners and a shadow that composite against the desktop.
     ///
-    /// The fullscreen picker is the exception: it covers the screen with the
-    /// shot, and anywhere the shot does not reach would otherwise be a hole
-    /// straight through to the desktop being selected on.
+    /// The fullscreen picker is the exception, and only once it has frozen: it
+    /// then covers the screen with the shot, and anywhere the shot does not
+    /// reach would otherwise be a hole straight through to the desktop being
+    /// selected on.
+    ///
+    /// Before the pointer goes down that hole is the whole point — it is what
+    /// makes the picker show the live desktop instead of a photograph of it.
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
-        if self.picking_fullscreen {
+        if self.picking_fullscreen && !self.picker_live {
             visuals.panel_fill.to_normalized_gamma_f32()
         } else {
             [0.0, 0.0, 0.0, 0.0]
@@ -1709,11 +1776,12 @@ impl ShotrApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        let (copy, save, space, undo, redo, delete) = ctx.input(|i| {
+        let (copy, save, space, dragging, undo, redo, delete) = ctx.input(|i| {
             (
                 copy_requested(&i.events, i.modifiers.shift),
                 shortcut(&i.events, egui::Key::S, None),
                 i.key_pressed(egui::Key::Space),
+                i.pointer.primary_down(),
                 shortcut(&i.events, egui::Key::Z, Some(false)),
                 shortcut(&i.events, egui::Key::Z, Some(true)),
                 i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace),
@@ -1794,8 +1862,16 @@ impl ShotrApp {
                         self.finish_selection(false);
                     }
                 }
+                // Space means two things, exactly as it does under
+                // `screencapture -i`: tapped on its own it switches to picking
+                // a window, held *during* a drag it moves the selection. They
+                // never collide because one needs the button down and the other
+                // needs it up — but only if this reads the button, which is
+                // what `dragging` is for. Without it, correcting a badly placed
+                // box threw the picker into window mode mid-gesture.
+                //
                 // Nothing to switch to when no window could be listed.
-                if space && !self.windows.is_empty() {
+                if space && !dragging && !self.windows.is_empty() {
                     self.pick_mode = match self.pick_mode {
                         PickMode::Region => PickMode::Window,
                         PickMode::Window => PickMode::Region,

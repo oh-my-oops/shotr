@@ -101,6 +101,50 @@ fn placement(shot: &MonitorShot, s: f64) -> [i32; 4] {
 struct Layout {
     rects: Vec<[u32; 4]>,
     size: (u32, u32),
+    map: DesktopMap,
+}
+
+/// How a rectangle the platform reported lands inside the stitched desktop.
+///
+/// The two numbers [`stitch`] already works in, kept so that something *other*
+/// than a monitor can be placed on the same canvas — a window, for instance,
+/// whose position the platform reports in exactly the units monitors use.
+///
+/// Without this the window picker could name a window but not draw a box round
+/// it, which is the difference between a list to read and a thing to point at.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct DesktopMap {
+    /// The single factor every monitor was scaled by. See [`shared_scale`].
+    pub scale: f64,
+    /// Where the top-left of the arrangement sat before it was moved to `(0,0)`,
+    /// in already-scaled units.
+    pub origin: (i32, i32),
+}
+
+impl Default for DesktopMap {
+    fn default() -> Self {
+        Self {
+            scale: 1.0,
+            origin: (0, 0),
+        }
+    }
+}
+
+impl DesktopMap {
+    /// Place a reported `(x, y, w, h)` onto the stitched image.
+    ///
+    /// Clamped at 1px rather than 0: a zero-sized rectangle is invisible, and
+    /// something invisible that can still be clicked is worse than something
+    /// small.
+    pub fn place(&self, rect: (i32, i32, u32, u32)) -> [i32; 4] {
+        let (x, y, w, h) = rect;
+        [
+            (x as f64 * self.scale).round() as i32 - self.origin.0,
+            (y as f64 * self.scale).round() as i32 - self.origin.1,
+            ((w as f64 * self.scale).round() as i32).max(1),
+            ((h as f64 * self.scale).round() as i32).max(1),
+        ]
+    }
 }
 
 fn layout(shots: &[MonitorShot]) -> Option<Layout> {
@@ -116,6 +160,10 @@ fn layout(shots: &[MonitorShot]) -> Option<Layout> {
     let max_y = placed.iter().map(|r| r[1] + r[3]).max()?;
 
     Some(Layout {
+        map: DesktopMap {
+            scale: s,
+            origin: (min_x, min_y),
+        },
         rects: placed
             .iter()
             .map(|r| {
@@ -185,14 +233,15 @@ pub struct MonitorView {
 /// per-monitor rectangles are what let the editor switch between "all screens"
 /// and one screen later by *cutting up this image*, with no second capture — so
 /// every view shows the same moment, and switching costs nothing.
-pub fn capture_desktop() -> Result<(RgbaImage, Vec<MonitorView>), String> {
+pub fn capture_desktop() -> Result<(RgbaImage, Vec<MonitorView>, DesktopMap), String> {
     let shots = capture_shots()?;
     if shots.is_empty() {
         return Err("No monitor found".into());
     }
     let views = views_for(&shots);
+    let map = layout(&shots).map(|l| l.map).unwrap_or_default();
     let image = stitch(&shots).ok_or_else(|| "Could not stitch the monitors together".to_string())?;
-    Ok((image, views))
+    Ok((image, views, map))
 }
 
 /// Downscale for a fast preview. Returns the scaled image plus the factor used.
@@ -209,6 +258,41 @@ pub fn make_preview(full: &RgbaImage, max_w: u32) -> (RgbaImage, f32) {
 #[cfg(test)]
 mod stitch_tests {
     use super::*;
+
+    /// A single monitor at native scale must place a window exactly where the
+    /// platform said it was. Anything else and the highlight sits beside the
+    /// window it claims to be on.
+    #[test]
+    fn one_monitor_places_a_window_unchanged() {
+        assert_eq!(DesktopMap::default().place((100, 40, 800, 600)), [100, 40, 800, 600]);
+    }
+
+    /// The arrangement is moved so its top-left is the origin, and a monitor
+    /// left of the primary one gives a negative reported x. Forget the shift
+    /// and every window on that screen is drawn off the canvas entirely.
+    #[test]
+    fn a_screen_left_of_the_primary_is_shifted_back_on() {
+        let map = DesktopMap { scale: 1.0, origin: (-1920, 0) };
+        assert_eq!(map.place((-1920, 0, 300, 200)), [0, 0, 300, 200]);
+        assert_eq!(map.place((0, 0, 300, 200)), [1920, 0, 300, 200]);
+    }
+
+    /// A Retina panel beside a 1x one makes the shared factor 2, and a window
+    /// reported in points has to be scaled with everything else.
+    #[test]
+    fn a_reported_rect_is_scaled_by_the_shared_factor() {
+        let map = DesktopMap { scale: 2.0, origin: (0, 0) };
+        assert_eq!(map.place((10, 20, 400, 300)), [20, 40, 800, 600]);
+    }
+
+    /// A window rounded away to nothing would be invisible and still clickable,
+    /// which is worse than a window that is merely small.
+    #[test]
+    fn a_window_never_places_as_nothing() {
+        let map = DesktopMap { scale: 0.01, origin: (0, 0) };
+        let [_, _, w, h] = map.place((0, 0, 10, 10));
+        assert!(w >= 1 && h >= 1, "a zero-sized window is a trap, not a target");
+    }
     use image::Rgba;
 
     /// A monitor that reports exactly what it captures — scale 1, the honest case.

@@ -35,6 +35,9 @@ pub enum Glyph {
     Back,
     /// Copy the selected shape.
     Duplicate,
+    /// Follows the pointer while a window is being chosen, so the gesture says
+    /// "this takes a picture" before anything is clicked.
+    Camera,
     /// The window controls. `cfg`-ed away on macOS, which draws Apple's
     /// coloured lights instead and must not be able to reach for these.
     #[cfg(not(target_os = "macos"))]
@@ -77,6 +80,20 @@ pub fn draw_glyph(painter: &egui::Painter, rect: egui::Rect, glyph: Glyph, color
             for x in [0.12_f32, 0.5, 0.88] {
                 painter.circle_filled(at(x, 0.5), w * 0.9, color);
             }
+        }
+        Glyph::Camera => {
+            // Body, then the raised hump over the lens, then the lens. Drawn at
+            // this size the hump is what separates a camera from a plain box.
+            painter.rect_stroke(
+                egui::Rect::from_two_pos(at(0.0, 0.22), at(1.0, 0.95)),
+                2.0,
+                stroke,
+                egui::StrokeKind::Middle,
+            );
+            painter.line_segment([at(0.30, 0.22), at(0.38, 0.06)], stroke);
+            painter.line_segment([at(0.38, 0.06), at(0.62, 0.06)], stroke);
+            painter.line_segment([at(0.62, 0.06), at(0.70, 0.22)], stroke);
+            painter.circle_stroke(at(0.5, 0.60), box_.width() * 0.20, stroke);
         }
         Glyph::Trash => {
             // Lid, then a tapering body: enough to read as a bin at 12pt.
@@ -464,6 +481,7 @@ mod tests {
                 Glyph::Redo,
                 Glyph::More,
                 Glyph::Trash,
+                Glyph::Camera,
                 #[cfg(not(target_os = "macos"))]
                 Glyph::Close,
                 #[cfg(not(target_os = "macos"))]

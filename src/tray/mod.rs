@@ -61,6 +61,13 @@ pub enum Command {
     /// One window, straight to the editor. The identifier is empty on macOS,
     /// where the native overlay does the choosing.
     CaptureWindow(String),
+    /// Open the picker already pointing at windows, and let the user say which
+    /// on the screen itself.
+    ///
+    /// Preferred wherever the platform reports where windows *are*, because
+    /// then the picker can answer the question and a menu of titles would ask
+    /// it twice — the reasoning macOS has always used for `screencapture -i -W`.
+    PickWindow,
     OpenFile,
     /// Recent shots, to reopen one.
     History,
@@ -71,6 +78,23 @@ pub enum Command {
 }
 
 impl Command {
+    /// Does this entry take a screenshot?
+    ///
+    /// Only these need the menu to be off the screen first — see
+    /// [`crate::daemon`]. Opening a file or Preferences does not care.
+    pub fn captures(&self) -> bool {
+        matches!(
+            self,
+            Command::CaptureRegion
+                | Command::CaptureFull
+                | Command::CaptureRegionCopy
+                | Command::CaptureFullCopy
+                | Command::CaptureMonitor(_)
+                | Command::CaptureWindow(_)
+                | Command::PickWindow
+        )
+    }
+
     /// The `shotr …` invocation this stands for. Every entry is one fresh
     /// process, which is the same shape capture has always used.
     pub fn args(&self) -> Vec<String> {
@@ -91,6 +115,7 @@ impl Command {
             Command::CaptureWindow(id) => {
                 vec!["--capture".into(), "--window".into(), id.clone()]
             }
+            Command::PickWindow => vec!["--capture".into(), "--pick-window".into()],
             Command::OpenFile => vec!["--open".into()],
             Command::History => vec!["--history".into()],
             Command::FromClipboard => vec!["--clipboard".into()],
@@ -102,6 +127,35 @@ impl Command {
 
 #[cfg(test)]
 mod tests {
+    /// Every entry that shoots has to wait for the menu, and nothing else may.
+    /// A new capture variant that forgets this puts the menu back in the corner
+    /// of the shot, which looks like a compositor bug rather than a missing
+    /// line here.
+    #[test]
+    fn exactly_the_shooting_entries_wait_for_the_menu() {
+        use super::Command;
+        for c in [
+            Command::CaptureRegion,
+            Command::CaptureFull,
+            Command::CaptureRegionCopy,
+            Command::CaptureFullCopy,
+            Command::CaptureMonitor(0),
+            Command::CaptureWindow(String::new()),
+            Command::PickWindow,
+        ] {
+            assert!(c.captures(), "{c:?} takes a screenshot and must let the menu close");
+        }
+        for c in [
+            Command::OpenFile,
+            Command::History,
+            Command::FromClipboard,
+            Command::Preferences,
+            Command::Quit,
+        ] {
+            assert!(!c.captures(), "{c:?} grabs nothing, so it must not be delayed");
+        }
+    }
+
     use super::Command;
 
     /// Every command has to name a real invocation. A new variant that forgets

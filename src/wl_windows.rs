@@ -95,6 +95,8 @@ pub fn list() -> Vec<WindowEntry> {
             title: e.title.clone(),
             app_id: e.app_id.clone(),
             identifier: e.identifier.clone(),
+            // The protocol publishes no geometry; see `WindowEntry::bounds`.
+            bounds: None,
         })
         .collect()
 }

@@ -5,7 +5,7 @@ use crate::i18n::t;
 
 use eframe::egui;
 
-use super::{OcrMode, PickMode, ShotrApp, Zoom};
+use super::{OcrMode, PickMode, ShotrApp, Source, Zoom};
 use crate::annotate::{Head, Layer, TextAlign, Tool};
 use crate::settings::Background;
 
@@ -36,15 +36,34 @@ impl ShotrApp {
         let img_rect = egui::Rect::from_center_size(canvas.center(), tsize * scale);
         let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
 
-        ui.painter()
-            .image(raw_tex.id(), img_rect, uv, egui::Color32::WHITE);
+        // Until the pointer goes down, show nothing and let the desktop itself
+        // come through the transparent window. The shot is only painted once
+        // the user commits to a selection, so the screen stops at the instant
+        // they reach for it rather than the instant the picker opened.
+        //
+        // Only honest when the capture lines up 1:1 with what is behind the
+        // window — see `live_lines_up`. Where it does not, the still goes up
+        // immediately, which is what shotr always did.
+        self.picker_live = self.picking_fullscreen
+            && !self.frozen
+            && live_lines_up(img_rect, canvas);
+        if !self.picker_live {
+            ui.painter()
+                .image(raw_tex.id(), img_rect, uv, egui::Color32::WHITE);
+        }
 
         match self.pick_mode {
             PickMode::Region => self.region_pick(ui, &resp, img_rect, &raw_tex),
             PickMode::Window => self.window_pick(ui, &resp, img_rect),
         }
 
-        if self.picking_fullscreen {
+        // Nothing on screen until the world has stopped. A live desktop with a
+        // caption floated over it is a window announcing itself; `screencapture
+        // -i` puts up a crosshair and not one word, and that is the whole
+        // difference in feel. Window mode is not a drag and never freezes, so
+        // it keeps its line — a list of titles with no key to leave it by would
+        // simply be a trap.
+        if self.picking_fullscreen && (self.frozen || self.pick_mode == PickMode::Window) {
             self.paint_picker_hint(ui.painter(), canvas);
         }
     }
@@ -55,14 +74,19 @@ impl ShotrApp {
         // Only offer window mode when there are windows to offer. xcap returns
         // an empty list on this compositor, and advertising a key that then
         // does nothing is worse than not mentioning it.
-        let text = match (self.pick_mode, self.windows.is_empty()) {
-            (PickMode::Region, true) => t("Drag to select   ·   Enter: whole screen   ·   Esc: cancel"),
-            (PickMode::Region, false) => {
-                t("Drag to select   ·   Space: pick a window   ·   Enter: whole screen   ·   Esc: cancel")
+        // Region only reaches here with a drag under way, so the line names
+        // what is still available *during* one. Advertising "Enter: whole
+        // screen" or "tap for a window" here would offer two things the button
+        // being down has already ruled out.
+        let text = match self.pick_mode {
+            PickMode::Region => t("Space: hold to move it   ·   Esc: cancel"),
+            // Two different gestures, so two different lines. Telling someone
+            // to click "in the list" when there is no list on screen sends
+            // them looking for one.
+            PickMode::Window if self.windows.iter().any(|w| w.bounds.is_some()) => {
+                t("Point at a window   ·   Space: back to region   ·   Esc: cancel")
             }
-            (PickMode::Window, _) => {
-                t("Click a window in the list   ·   Space: back to region   ·   Esc: cancel")
-            }
+            PickMode::Window => t("Click a window in the list   ·   Space: back to region   ·   Esc: cancel"),
         };
         let font = egui::FontId::proportional(15.0);
         let galley = painter.layout_no_wrap(text.to_owned(), font, egui::Color32::WHITE);
@@ -84,6 +108,24 @@ impl ShotrApp {
         img_rect: egui::Rect,
         raw_tex: &egui::TextureHandle,
     ) {
+        // Apple's overlay puts a crosshair up for the whole gesture. The arrow
+        // pointer reads as "this window wants a click" rather than "drag a box
+        // out of the desktop", which is the one thing the picker has to say.
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+
+        // Freeze at the moment of commitment rather than the moment the picker
+        // opened. Pressing down is that moment; letting go without having
+        // selected anything hands the live desktop back, so a stray click does
+        // not leave the screen stopped with nothing to show for it.
+        if resp.is_pointer_button_down_on() {
+            if !self.frozen {
+                self.shoot_under_the_picker();
+            }
+            self.frozen = true;
+        } else if self.sel_rect.is_none() {
+            self.frozen = false;
+        }
+
         if resp.drag_started() {
             self.sel_start = resp.interact_pointer_pos().map(|p| clamp_pos(p, img_rect));
             self.sel_rect = None;
@@ -92,7 +134,23 @@ impl ShotrApp {
         if resp.dragged()
             && let (Some(a), Some(p)) = (self.sel_start, resp.interact_pointer_pos())
         {
-            let r = egui::Rect::from_two_pos(a, clamp_pos(p, img_rect));
+            // Space held *during* the drag moves the whole selection instead of
+            // resizing it — `screencapture -i` lets you correct a box begun in
+            // the wrong place without letting go, and there is no other way to
+            // fix the first corner once it is down.
+            //
+            // The anchor travels with the box, so releasing Space resumes
+            // resizing from where the pointer actually is rather than snapping.
+            let r = if ui.input(|i| i.key_down(egui::Key::Space)) {
+                let now = self
+                    .sel_rect
+                    .unwrap_or_else(|| egui::Rect::from_two_pos(a, p));
+                let d = shift_inside(now, resp.drag_delta(), img_rect);
+                self.sel_start = Some(a + d);
+                now.translate(d)
+            } else {
+                egui::Rect::from_two_pos(a, clamp_pos(p, img_rect))
+            };
             self.sel_rect = Some(r);
             self.crop_px = rect_to_full_px(
                 r,
@@ -122,6 +180,16 @@ impl ShotrApp {
             );
             p.image(raw_tex.id(), sel, su, egui::Color32::WHITE);
             draw_border(p, sel, accent_stroke());
+
+            // The readout reads `crop_px` rather than measuring the rectangle
+            // again: it has to promise the size you are about to get, and two
+            // derivations of one number drift by a pixel at some scales. Below
+            // the 4px floor `crop_px` is `None`, and there is nothing to
+            // promise — which is also when no crop would happen.
+            if let Some([_, _, w, h]) = self.crop_px {
+                let at = ui.ctx().pointer_latest_pos().unwrap_or(sel.right_bottom());
+                paint_size_badge(p, at, w, h, img_rect);
+            }
         }
     }
 
@@ -133,11 +201,46 @@ impl ShotrApp {
     /// no rectangle to hover. What you get in exchange is better than a crop —
     /// the pixels come from the window's own buffer, so a window behind another
     /// still captures whole.
+    /// Where a window the platform reported lands on the picture as drawn.
+    ///
+    /// Two hops, and both are needed. [`crate::capture::DesktopMap`] puts a
+    /// reported rectangle onto the stitched desktop, which is the same thing it
+    /// does for monitors; then the picture on screen may be *one monitor cut
+    /// out* of that desktop rather than the whole of it, and it is scaled to
+    /// the canvas. Skip either and the box lands somewhere plausible but wrong,
+    /// which is worse than no box at all.
+    fn window_box(&self, bounds: (i32, i32, u32, u32), img_rect: egui::Rect) -> egui::Rect {
+        let [x, y, w, h] = self.desktop_map.place(bounds);
+        let (ox, oy) = match self.source {
+            Source::All => (0, 0),
+            Source::Monitor(i) => self
+                .monitor_views
+                .get(i)
+                .map(|v| (v.rect[0] as i32, v.rect[1] as i32))
+                .unwrap_or((0, 0)),
+        };
+        let sx = img_rect.width() / self.capture_full.width().max(1) as f32;
+        let sy = img_rect.height() / self.capture_full.height().max(1) as f32;
+        egui::Rect::from_min_size(
+            egui::pos2(
+                img_rect.min.x + (x - ox) as f32 * sx,
+                img_rect.min.y + (y - oy) as f32 * sy,
+            ),
+            egui::vec2(w as f32 * sx, h as f32 * sy),
+        )
+    }
+
+    /// Point at a window and it lights up, the way `screencapture -i -W` does.
+    ///
+    /// Only possible where the platform says *where* a window is. On Wayland it
+    /// does not — see [`crate::winlist::WindowEntry::bounds`] — and there this
+    /// falls back to a list of titles, which is the only thing a client can
+    /// offer when it may name a window but never locate it.
     fn window_pick(&mut self, ui: &mut egui::Ui, resp: &egui::Response, img_rect: egui::Rect) {
         let painter = ui.painter().clone();
-        painter.rect_filled(img_rect, 0.0, egui::Color32::from_black_alpha(170));
 
         if self.windows.is_empty() {
+            painter.rect_filled(img_rect, 0.0, egui::Color32::from_black_alpha(170));
             painter.text(
                 img_rect.center(),
                 egui::Align2::CENTER_CENTER,
@@ -148,12 +251,76 @@ impl ShotrApp {
             return;
         }
 
+        if self.windows.iter().all(|w| w.bounds.is_none()) {
+            self.window_list(&painter, resp, img_rect);
+            return;
+        }
+
+        // Nothing is dimmed. The desktop showing through is the real one, and
+        // the only mark on it is the window about to be taken — which is the
+        // whole difference between pointing at something and reading a menu.
+        let hover = resp.hover_pos();
+        self.hover_window = hover.and_then(|at| {
+            self.windows
+                .iter()
+                .enumerate()
+                // Last wins: the backends hand these over in stacking order, so
+                // the last match is the one actually on top at that point.
+                .rfind(|(_, w)| {
+                    w.bounds
+                        .is_some_and(|b| self.window_box(b, img_rect).contains(at))
+                })
+                .map(|(i, _)| i)
+        });
+
+        if let Some(i) = self.hover_window
+            && let Some(bounds) = self.windows[i].bounds
+        {
+            let rect = self.window_box(bounds, img_rect);
+            painter.rect_filled(rect, 0.0, egui::Color32::from_white_alpha(38));
+            draw_border(&painter, rect, accent_stroke());
+            self.paint_window_label(&painter, rect, &self.windows[i].label());
+            if resp.clicked() {
+                self.capture_window(i);
+                return;
+            }
+        }
+
+        if let Some(at) = hover {
+            paint_camera(&painter, at);
+        }
+    }
+
+    /// The window's name, on the window, so a click is never a guess between
+    /// two identical-looking editors.
+    fn paint_window_label(&self, painter: &egui::Painter, rect: egui::Rect, label: &str) {
+        let galley = painter.layout_no_wrap(
+            label.to_owned(),
+            egui::FontId::proportional(13.0),
+            egui::Color32::WHITE,
+        );
+        let pad = egui::vec2(10.0, 6.0);
+        let size = galley.size() + pad * 2.0;
+        // Inside the window rather than above it: a window at the top of the
+        // screen has nothing above it to draw on.
+        let at = egui::pos2(
+            (rect.center().x - size.x / 2.0).max(rect.min.x + 4.0),
+            (rect.min.y + 12.0).min(rect.max.y - size.y - 4.0),
+        );
+        let box_ = egui::Rect::from_min_size(at, size);
+        painter.rect_filled(box_, 6.0, egui::Color32::from_black_alpha(205));
+        painter.galley(at + pad, galley, egui::Color32::WHITE);
+    }
+
+    /// The Wayland fallback: a list, because there is no rectangle to point at.
+    fn window_list(&mut self, painter: &egui::Painter, resp: &egui::Response, img_rect: egui::Rect) {
+        painter.rect_filled(img_rect, 0.0, egui::Color32::from_black_alpha(170));
         const ROW: f32 = 34.0;
         let width = (img_rect.width() * 0.46).clamp(320.0, 760.0);
         let height = ROW * self.windows.len() as f32 + 16.0;
         let panel = egui::Rect::from_center_size(img_rect.center(), egui::vec2(width, height));
         painter.rect_filled(panel, 10.0, egui::Color32::from_rgb(0x1b, 0x1d, 0x22));
-        draw_border(&painter, panel, egui::Stroke::new(1.0_f32, egui::Color32::from_gray(60)));
+        draw_border(painter, panel, egui::Stroke::new(1.0_f32, egui::Color32::from_gray(60)));
 
         let hover = resp.hover_pos();
         let mut chosen = None;
@@ -1700,6 +1867,89 @@ fn rect_to_full_px(
     (w >= 4 && h >= 4).then_some([x0 as u32, y0 as u32, w, h])
 }
 
+/// Whether the desktop behind a transparent picker lines up with the capture
+/// the crop will come from.
+///
+/// It only does when the shot is drawn over the whole window at 1:1. On several
+/// monitors the stitched desktop is wider than the screen the picker is on, so
+/// it is letterboxed and shrunk — and then the pixels under the pointer are
+/// *not* the pixels that would be cropped. Showing through in that case would
+/// have the user select one thing and receive another, so the still goes up
+/// instead and shotr behaves exactly as it always did.
+fn live_lines_up(img_rect: egui::Rect, canvas: egui::Rect) -> bool {
+    const SLACK: f32 = 0.5;
+    (img_rect.min.x - canvas.min.x).abs() < SLACK
+        && (img_rect.min.y - canvas.min.y).abs() < SLACK
+        && (img_rect.max.x - canvas.max.x).abs() < SLACK
+        && (img_rect.max.y - canvas.max.y).abs() < SLACK
+}
+
+/// How far a selection may actually move, given it has to stay on the shot.
+///
+/// The guard is load-bearing rather than defensive: `f32::clamp` *panics* when
+/// its bounds cross, and they cross exactly when the selection is already wider
+/// than the shot — which the picker reaches by dragging past an edge on a
+/// window narrower than the desktop behind it.
+fn shift_inside(r: egui::Rect, d: egui::Vec2, bounds: egui::Rect) -> egui::Vec2 {
+    let axis = |lo: f32, hi: f32, d: f32| if lo > hi { 0.0 } else { d.clamp(lo, hi) };
+    egui::vec2(
+        axis(bounds.min.x - r.min.x, bounds.max.x - r.max.x, d.x),
+        axis(bounds.min.y - r.min.y, bounds.max.y - r.max.y, d.y),
+    )
+}
+
+/// Where the size readout sits: below and right of the pointer, pulled back
+/// inside `bounds` once the drag reaches an edge.
+///
+/// Pure, because the failure it guards against is the badge sliding off the
+/// screen exactly when the selection is largest — the moment you most want to
+/// read it, and the one a test can reach but a glance at a small window cannot.
+fn badge_rect(at: egui::Pos2, size: egui::Vec2, bounds: egui::Rect) -> egui::Rect {
+    const GAP: f32 = 16.0;
+    let mut r = egui::Rect::from_min_size(at + egui::vec2(GAP, GAP), size);
+    if r.max.x > bounds.max.x {
+        r = r.translate(egui::vec2(-(size.x + GAP * 2.0), 0.0));
+    }
+    if r.max.y > bounds.max.y {
+        r = r.translate(egui::vec2(0.0, -(size.y + GAP * 2.0)));
+    }
+    // Flipping can push it off the near edge instead, on a shot narrower than
+    // the badge or with the pointer in the very corner.
+    r.translate(egui::vec2(
+        (bounds.min.x - r.min.x).max(0.0),
+        (bounds.min.y - r.min.y).max(0.0),
+    ))
+}
+
+/// The pixel size of the pending crop, following the pointer.
+///
+/// The selection frame alone cannot tell 800px from 1200, and this is the only
+/// thing on the picker that says what the capture will be — Apple's overlay
+/// keeps the same number under its crosshair for the whole drag.
+fn paint_size_badge(p: &egui::Painter, at: egui::Pos2, w: u32, h: u32, bounds: egui::Rect) {
+    const PAD: egui::Vec2 = egui::vec2(8.0, 4.0);
+    let galley = p.layout_no_wrap(
+        format!("{w} × {h}"),
+        egui::FontId::proportional(12.0),
+        egui::Color32::WHITE,
+    );
+    let rect = badge_rect(at, galley.size() + PAD * 2.0, bounds);
+    p.rect_filled(rect, 5.0, egui::Color32::from_black_alpha(205));
+    p.galley(rect.min + PAD, galley, egui::Color32::WHITE);
+}
+
+/// The camera that follows the pointer while a window is being chosen.
+///
+/// Offset down and right of the hotspot, the way a real cursor sits, so it
+/// never covers the edge the pointer is testing.
+fn paint_camera(painter: &egui::Painter, at: egui::Pos2) {
+    const SIDE: f32 = 30.0;
+    let rect = egui::Rect::from_min_size(at + egui::vec2(10.0, 12.0), egui::Vec2::splat(SIDE));
+    // A dark disc under it, or the strokes vanish against a pale window.
+    painter.circle_filled(rect.center(), SIDE * 0.62, egui::Color32::from_black_alpha(190));
+    super::icons::draw_glyph(painter, rect, super::icons::Glyph::Camera, egui::Color32::WHITE);
+}
+
 fn draw_border(p: &egui::Painter, r: egui::Rect, stroke: egui::Stroke) {
     p.line_segment([r.left_top(), r.right_top()], stroke);
     p.line_segment([r.right_top(), r.right_bottom()], stroke);
@@ -1869,6 +2119,118 @@ mod tests {
                 "double-clicking bare canvas must still copy and close"
             );
         });
+    }
+
+    /// One monitor, picker filling it: the desktop behind is exactly the
+    /// capture, so the window may go transparent and show it live.
+    #[test]
+    fn a_full_bleed_shot_may_show_through() {
+        let canvas = r(0.0, 0.0, 3440.0, 1440.0);
+        assert!(live_lines_up(canvas, canvas));
+    }
+
+    /// Several monitors: the stitched desktop is wider than the screen the
+    /// picker is on, so it is shrunk and letterboxed. Showing through here
+    /// would put live pixels under a pointer whose coordinates address a
+    /// scaled-down composite — select one thing, receive another.
+    #[test]
+    fn a_letterboxed_shot_must_not_show_through() {
+        let canvas = r(0.0, 0.0, 3440.0, 1440.0);
+        let shrunk = r(0.0, 300.0, 3440.0, 1140.0);
+        assert!(
+            !live_lines_up(shrunk, canvas),
+            "a scaled composite must stay a still, or the crop will not be what was pointed at"
+        );
+    }
+
+    /// Sub-pixel rounding in the fit is not a mismatch worth a grey screen.
+    #[test]
+    fn rounding_does_not_count_as_a_mismatch() {
+        let canvas = r(0.0, 0.0, 1920.0, 1080.0);
+        let nudged = r(0.2, -0.1, 1920.1, 1079.8);
+        assert!(live_lines_up(nudged, canvas));
+    }
+
+    /// The badge must stay readable wherever the drag ends, including the
+    /// corners — where the naive "below and right of the pointer" placement
+    /// puts it off the shot entirely.
+    #[test]
+    fn the_size_badge_stays_on_the_shot() {
+        let bounds = r(0.0, 0.0, 1920.0, 1080.0);
+        let size = egui::vec2(74.0, 21.0);
+        for at in [
+            egui::pos2(0.0, 0.0),
+            egui::pos2(960.0, 540.0),
+            egui::pos2(1919.0, 1079.0),
+            egui::pos2(1919.0, 0.0),
+            egui::pos2(0.0, 1079.0),
+        ] {
+            let got = badge_rect(at, size, bounds);
+            assert!(
+                bounds.contains_rect(got),
+                "a drag ending at {at:?} puts the size readout off the shot: {got:?}"
+            );
+        }
+    }
+
+    /// Below-and-right by default: anywhere else and it sits under the pointer
+    /// itself, which is exactly where the user is looking.
+    #[test]
+    fn the_size_badge_clears_the_pointer() {
+        let bounds = r(0.0, 0.0, 1920.0, 1080.0);
+        let at = egui::pos2(400.0, 300.0);
+        let got = badge_rect(at, egui::vec2(74.0, 21.0), bounds);
+        assert!(
+            got.min.x > at.x && got.min.y > at.y,
+            "the readout is under the pointer, so the cursor covers it: {got:?}"
+        );
+    }
+
+    /// A shot narrower than the badge has no room on either side of the
+    /// pointer. It still has to land inside rather than hang off the right.
+    #[test]
+    fn the_size_badge_survives_a_shot_narrower_than_itself() {
+        let bounds = r(0.0, 0.0, 60.0, 40.0);
+        let got = badge_rect(egui::pos2(55.0, 35.0), egui::vec2(74.0, 21.0), bounds);
+        assert_eq!(
+            (got.min.x, got.min.y),
+            (bounds.min.x, bounds.min.y),
+            "with no room either way the readout must pin to the near corner, not overflow"
+        );
+    }
+
+    /// Holding Space walks the selection to the edge and no further. The
+    /// selection must not leave the shot, because `crop_imm` clamps and a
+    /// clamped miss is a 0×0 image.
+    #[test]
+    fn holding_space_cannot_push_the_selection_off_the_shot() {
+        let bounds = r(0.0, 0.0, 1000.0, 800.0);
+        let sel = r(880.0, 700.0, 960.0, 760.0);
+        let d = shift_inside(sel, egui::vec2(500.0, 500.0), bounds);
+        let moved = sel.translate(d);
+        assert!(
+            bounds.contains_rect(moved),
+            "the selection walked off the shot: {moved:?}"
+        );
+        assert_eq!(
+            (moved.max.x, moved.max.y),
+            (bounds.max.x, bounds.max.y),
+            "it should travel right up to the edge, not stop short of it"
+        );
+    }
+
+    /// `f32::clamp` panics when its bounds cross, and they cross exactly when
+    /// the selection is already bigger than the shot. That is reachable, so it
+    /// must return "cannot move" rather than take the process down.
+    #[test]
+    fn a_selection_bigger_than_the_shot_simply_does_not_move() {
+        let bounds = r(0.0, 0.0, 100.0, 100.0);
+        let sel = r(-50.0, -50.0, 350.0, 350.0);
+        assert_eq!(
+            shift_inside(sel, egui::vec2(10.0, -10.0), bounds),
+            egui::Vec2::ZERO,
+            "a selection with no room to move must report no movement, not panic"
+        );
     }
 
     #[test]

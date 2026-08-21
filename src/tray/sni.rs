@@ -30,6 +30,20 @@ impl ShotrTray {
 }
 
 impl ksni::Tray for ShotrTray {
+    /// A left click opens the menu, the same as clicking the status item does
+    /// on macOS.
+    ///
+    /// Without this the panel calls `Activate` instead, and the most obvious
+    /// gesture on the icon — one left click — froze the screen into a region
+    /// picker. The menu *is* the decision about what to capture, so skipping
+    /// straight past it answers a question the user has not been asked yet, and
+    /// the way out is Escape rather than anything on screen.
+    ///
+    /// ksni turns this into the `ItemIsMenu` property plus a deliberate
+    /// `UnknownMethod` reply to `Activate`, which is what GNOME's appindicator
+    /// extension and KDE Plasma < 6.4 need before they will honour it.
+    const MENU_ON_ACTIVATE: bool = true;
+
     fn id(&self) -> String {
         "shotr".into()
     }
@@ -46,14 +60,15 @@ impl ksni::Tray for ShotrTray {
     fn tool_tip(&self) -> ksni::ToolTip {
         ksni::ToolTip {
             title: "shotr".into(),
-            description: t("Click to pick a region").into(),
+            description: t("Click to choose what to capture").into(),
             ..Default::default()
         }
     }
 
-    /// Panels that open the menu on left click will do so; those that instead
-    /// call Activate get the most common action, which is a region capture.
-    fn activate(&mut self, _x: i32, _y: i32) {
+    /// Middle click, which no panel spends on anything else. The menu owns the
+    /// left button now, so this is the one gesture left for the shortcut that
+    /// `Activate` used to be.
+    fn secondary_activate(&mut self, _x: i32, _y: i32) {
         self.send(Command::CaptureRegion);
     }
 
@@ -75,17 +90,12 @@ impl ksni::Tray for ShotrTray {
             }
             .into(),
             SubMenu {
-                label: t("Capture a whole screen").into(),
+                label: with_arrow_room(t("Capture a whole screen")),
                 submenu: screen_items(),
                 ..Default::default()
             }
             .into(),
-            SubMenu {
-                label: t("Capture a window").into(),
-                submenu: window_items(),
-                ..Default::default()
-            }
-            .into(),
+            window_entry(),
             MenuItem::Separator,
             StandardItem {
                 label: t("Open image…").into(),
@@ -113,7 +123,7 @@ impl ksni::Tray for ShotrTray {
             }
             .into(),
             SubMenu {
-                label: t("Help").into(),
+                label: with_arrow_room(t("Help")),
                 submenu: vec![
                     StandardItem {
                         label: t("Bind a shortcut to: shotr --capture").into(),
@@ -134,6 +144,24 @@ impl ksni::Tray for ShotrTray {
             .into(),
         ]
     }
+}
+
+/// A submenu label with room on its right for the arrow Plasma draws there.
+///
+/// The panel sizes the popup to its longest label and leaves a margin past the
+/// arrow, but reserves nothing for the arrow itself — so on the *widest* row the
+/// indicator is drawn onto the text. Measured on Plasma 6/X11: a 1px gap between
+/// the last letter of "Capture a whole screen" and the chevron, while the short
+/// "Help" submenu two rows down had the width of the popup to spare. It bites
+/// only the widest item, which is why shortening the label cannot fix it: the
+/// arrow simply follows whichever submenu ends up longest.
+///
+/// dbusmenu carries no width to set and no arrow metric to read, so padding the
+/// label is the only lever there is. An em quad rather than spaces, because
+/// trailing ASCII whitespace is invisible to whoever reads this next and is the
+/// first thing an editor strips.
+fn with_arrow_room(label: &str) -> String {
+    format!("{label}\u{2003}")
 }
 
 /// Every screen at once, then one entry per monitor.
@@ -165,6 +193,29 @@ fn screen_items() -> Vec<MenuItem<ShotrTray>> {
         .into()
     }));
     items
+}
+
+/// One entry or a submenu, decided by whether the picker can do the pointing.
+///
+/// Where the platform reports window geometry the picker highlights whatever
+/// the pointer is over, so a menu of titles would ask the same question twice
+/// and answer it worse — you would be reading names for windows you can see.
+/// Wayland reports no geometry, and there the list is the only thing on offer.
+fn window_entry() -> MenuItem<ShotrTray> {
+    if crate::winlist::list().iter().any(|w| w.bounds.is_some()) {
+        return StandardItem {
+            label: t("Capture a window…").into(),
+            activate: Box::new(|t: &mut ShotrTray| t.send(Command::PickWindow)),
+            ..Default::default()
+        }
+        .into();
+    }
+    SubMenu {
+        label: with_arrow_room(t("Capture a window")),
+        submenu: window_items(),
+        ..Default::default()
+    }
+    .into()
 }
 
 /// One entry per window, listed the moment the menu opens — any earlier and it
@@ -266,6 +317,31 @@ fn icon(size: u32) -> Icon {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A submenu whose label is the menu's widest gets Plasma's arrow drawn on
+    /// its last letter. Nothing about adding a `SubMenu` says so, and the fault
+    /// shows up only on screen, so the source is checked instead.
+    #[test]
+    fn every_submenu_pads_its_label_for_the_arrow() {
+        let whole = std::fs::read_to_string("src/tray/sni.rs").expect("read own source");
+        // Stop at the tests: this one names the pattern it is looking for.
+        let text = &whole[..whole.find("#[cfg(test)]").expect("find the test module")];
+        let mut bare = Vec::new();
+        for block in text.split("SubMenu {").skip(1) {
+            let label = block
+                .lines()
+                .find(|l| l.trim_start().starts_with("label:"))
+                .unwrap_or("<no label>")
+                .trim();
+            if !label.contains("with_arrow_room(") {
+                bare.push(label.to_string());
+            }
+        }
+        assert!(
+            bare.is_empty(),
+            "these submenus would wear their own arrow on Plasma: {bare:?}"
+        );
+    }
 
     #[test]
     fn icon_has_the_right_buffer_length() {
