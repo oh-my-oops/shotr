@@ -14,6 +14,8 @@ pub mod prefs_ui;
 pub mod render;
 pub mod settings;
 pub mod tray;
+#[cfg(target_os = "linux")]
+pub mod uri;
 pub mod wallpaper;
 pub mod winlist;
 #[cfg(target_os = "linux")]

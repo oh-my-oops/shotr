@@ -67,7 +67,7 @@ src/
     mod.rs          hotkey text, the bindable actions, candidates   (all platforms)
     macos.rs          └─ Carbon registration, and Apple's own       (macOS only)
   notify.rs         one line from a process with no window                (all platforms)
-  wallpaper.rs      current desktop wallpaper, per platform
+  wallpaper.rs      current desktop wallpaper: COSMIC, Plasma, GNOME, per platform
   settings/
     mod.rs          config paths, presets, load/save
     prefs.rs          └─ application behaviour, edited in Preferences
