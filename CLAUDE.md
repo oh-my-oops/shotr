@@ -198,6 +198,39 @@ egui gives the click to the *last* widget that claimed the spot, which is what
 the drag bands (allocated before the buttons on them) and the resize bands
 (allocated after everything) rely on.
 
+**The sidebar card carries the window controls, so it hangs on whichever side
+that platform puts them.** `shell::CARD_ON_LEFT` is the one place that decides:
+left on macOS, right on Linux and Windows. The two cannot be separated, because
+the controls are laid out from one end of the *card's own* strip rather than
+from the frame — so a card on the left under the Windows arrangement leaves them
+stranded in mid-window. Measured on a 2000px editor: the cluster sat at x ≈ 300,
+which reads as a second titlebar floating over the picture rather than as this
+window's own.
+
+Note what the card move did *not* require: `window_controls` still has one
+branch per platform, and neither knows which side the card is on. Each lays its
+controls out from the end of the strip its own desktop puts them at — Apple's
+lights from the left, — ▢ ✕ from the right — and moving the card is what makes
+that end the window's outer corner on both. Apple's lights everywhere was tried
+in between and reverted: the controls follow the desktop, not the app's
+inspiration.
+
+Only three places mention a side — `Shell::clear_of_card`, `layout` and
+`shell::resize_band_rects` — and nothing outside `shell.rs` reads the card's
+coordinates at all. The bands are the easy one to forget: the horizontal grabs
+run along the stretch of edge the card leaves free, and the two diagonal grabs
+sit on the corners it is *not* on, so both follow the flag too. `band_rects` is
+the shared geometry and takes that span and that corner as arguments, because
+Preferences needs the same bands with a card that never moves; `resize_band_rects`
+is the editor deciding the arguments, and it is the tested one.
+
+Do not try to prove the bands work by synthesising a drag. Measured on Plasma
+X11: `xdotool mousedown` + `mousemove` on the top bar moves the window not at
+all — and that path is unchanged code known to work by hand. `StartDrag` and
+`BeginResize` hand the gesture to the window manager, which grabs the pointer,
+and a synthetic motion never reaches that grab. The rectangles are what the
+tests can pin; the gesture needs a hand.
+
 **`Ui::new_child` without an `id_salt` gives every child the same id.** Read
 `ui.rs:269`: the salt defaults to `Id::from("child")`, so five sibling children
 share one `stable_id` and are told apart only by `next_auto_id_salt` — a
@@ -982,6 +1015,29 @@ The macOS one is worth reading as a method. Three rounds of reading binaries
 screencapture` while the picker was open settled it in seconds. Prefer watching
 the program run over inferring from what it links.
 
+**A layout change is the one kind a green test suite says nothing about, so
+capture the window and measure it.** On X11 that is two commands:
+
+```bash
+WID=$(DISPLAY=:0 xdotool search --name '^shotr$' | head -1)
+DISPLAY=:0 xdotool windowsize "$WID" 1400 880
+DISPLAY=:0 import -window "$WID" /tmp/shell.png
+```
+
+On Wayland there is no way to grab another client's window — `grim` may not be
+installed, KDE's `spectacle` needs KWin, and the desktop portal's `Screenshot`
+refuses a non-interactive call under COSMIC. Dropping `WAYLAND_DISPLAY` makes
+winit fall back to XWayland and the recipe above works again:
+
+```bash
+setsid env -u WAYLAND_DISPLAY DISPLAY=:0 shotr --open SHOT &
+```
+
+Then measure rather than squint — `magick /tmp/shell.png -format '%[pixel:p{X,Y}]' info:`
+answers "is the card flush with the frame's edge" with a number. The transparent
+margin outside the frame comes back as pure black, which is what makes the
+card's edge findable at all.
+
 ## Licence
 
 GPL-3.0-only. `src/main.rs` carries the notice the licence asks each source
@@ -1000,6 +1056,7 @@ GPLv2 direction — is a licensing decision, not a routine `cargo add`.
 | Tray daemon | ksni (SNI over D-Bus) | tray-icon on winit | tray-icon on winit |
 | Single instance | unix socket | named pipe | unix socket |
 | Editor window controls | drawn: — ▢ ✕, right of the strip | same | Apple's lights, left of the strip |
+| Editor sidebar card | right edge of the frame | same | left edge |
 | Editor window transparency | yes, given a compositor | yes | yes |
 | Capture hotkey | the desktop binds `shotr --capture` | the desktop binds it | shotr binds it, in Preferences |
 | Screen recording grant | — | — | TCC, per bundle |

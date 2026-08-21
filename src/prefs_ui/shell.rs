@@ -114,7 +114,18 @@ impl PrefsApp {
 
         // No band along the west edge: the card covers it, and a 6px strip that
         // resizes the window instead of selecting a section would be a trap.
-        crate::app::shell::resize_bands(ui, shell.window, shell.window.min.x, false);
+        // The card is shorter than the body and overhangs nothing, so the
+        // horizontal bands run the full width and the diagonals stay on the
+        // right — this window's card never moves the way the editor's does.
+        crate::app::shell::resize_bands(
+            ui,
+            crate::app::shell::band_rects(
+                shell.window,
+                (shell.window.min.x, shell.window.max.x),
+                false,
+                false,
+            ),
+        );
     }
 
     // -------------------------------------------------------- the title bar

@@ -2,8 +2,9 @@
 //!
 //! There is no system titlebar here. The window is transparent, we draw a
 //! rounded frame inside it, and the sidebar is a separate card that stands
-//! *proud* of that frame — taller than it, overlapping its left edge, carrying
-//! its own shadow and the window controls. The picture tucks in behind.
+//! *proud* of that frame — taller than it, overlapping one of its vertical
+//! edges, carrying its own shadow and the window controls. The picture tucks in
+//! behind. Which edge is [`CARD_ON_LEFT`].
 //!
 //! egui has no z-order between panels, so none of this can be built out of
 //! `SidePanel` + `CentralPanel`: it is one painter and a handful of explicit
@@ -74,17 +75,30 @@ const RESIZE_BAND: f32 = 6.0;
 /// How far in from a corner the diagonal grab starts.
 const RESIZE_CORNER: f32 = 16.0;
 
+/// Which vertical edge of the frame the sidebar card hangs on.
+///
+/// The card carries the window controls, so it goes on the side that platform
+/// puts them: left on macOS, where Apple's lights belong at the top left, and
+/// right on Linux and Windows, where — ▢ ✕ belong at the top right.
+///
+/// This is not decoration. The controls are laid out from one end of the
+/// card's own strip, so a card on the wrong side strands them in mid-window:
+/// measured on a 2000 px editor with the card on the left, — ▢ ✕ sat at
+/// x ≈ 300, reading as a floating mini-titlebar rather than as this window's.
+pub(super) const CARD_ON_LEFT: bool = cfg!(target_os = "macos");
+
 /// Where each piece of the shell landed this frame.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) struct Shell {
     /// The frame the user sees. Everything outside it is the transparent
     /// margin the shadows fall into.
     pub window: egui::Rect,
-    /// The card. Taller than the window and overlapping its left edge.
+    /// The card. Taller than the window and overlapping one vertical edge of
+    /// it — which one is [`CARD_ON_LEFT`].
     pub sidebar: egui::Rect,
-    /// The three bars below run *under* the card's left overhang, so their
-    /// fills and rules have no seam against it. Anything that has to be seen
-    /// goes through [`Shell::clear_of_card`] first.
+    /// The three bars below run *under* the card's horizontal overhang, so
+    /// their fills and rules have no seam against it. Anything that has to be
+    /// seen goes through [`Shell::clear_of_card`] first.
     pub topbar: egui::Rect,
     pub canvas: egui::Rect,
     pub status: egui::Rect,
@@ -94,7 +108,11 @@ impl Shell {
     /// The part of a bar the card is not sitting on top of.
     pub fn clear_of_card(&self, rect: egui::Rect) -> egui::Rect {
         let mut r = rect;
-        r.min.x = self.sidebar.max.x.min(r.max.x);
+        if CARD_ON_LEFT {
+            r.min.x = self.sidebar.max.x.min(r.max.x);
+        } else {
+            r.max.x = self.sidebar.min.x.max(r.min.x);
+        }
         r
     }
 }
@@ -103,19 +121,26 @@ impl Shell {
 /// can be checked without a display.
 pub(super) fn layout(available: egui::Rect) -> Shell {
     let window = available.shrink(theme::SHELL_MARGIN);
+    let card_w = SIDEBAR_W.min(window.width());
+    let card_x = if CARD_ON_LEFT {
+        window.min.x
+    } else {
+        window.max.x - card_w
+    };
     let sidebar = egui::Rect::from_min_size(
-        window.left_top() - egui::vec2(0.0, theme::OVERHANG_V),
-        egui::vec2(
-            SIDEBAR_W.min(window.width()),
-            window.height() + theme::OVERHANG_V * 2.0,
-        ),
+        egui::pos2(card_x, window.min.y - theme::OVERHANG_V),
+        egui::vec2(card_w, window.height() + theme::OVERHANG_V * 2.0),
     );
 
     // The bars run under the card by exactly the horizontal overhang, so the
     // canvas fill meets the card with no seam even where its rounded corners
     // curve away from the edge.
     let mut content = window;
-    content.min.x = (sidebar.max.x - theme::OVERHANG_H).min(window.max.x);
+    if CARD_ON_LEFT {
+        content.min.x = (sidebar.max.x - theme::OVERHANG_H).min(window.max.x);
+    } else {
+        content.max.x = (sidebar.min.x + theme::OVERHANG_H).max(window.min.x);
+    }
 
     let topbar = egui::Rect::from_min_size(
         content.left_top(),
@@ -136,6 +161,21 @@ pub(super) fn layout(available: egui::Rect) -> Shell {
         topbar,
         canvas,
         status,
+    }
+}
+
+/// The editor's six grab bands: which stretch of the frame's horizontal edges
+/// the sidebar card leaves free, and which pair of corners it drives the
+/// diagonal grabs onto. [`band_rects`] does the geometry; this decides the
+/// arguments, and [`CARD_ON_LEFT`] is the whole of that decision.
+pub(super) fn resize_band_rects(
+    shell: Shell,
+) -> [(egui::Rect, egui::ResizeDirection, egui::CursorIcon); 6] {
+    let (w, s) = (shell.window, shell.sidebar);
+    if CARD_ON_LEFT {
+        band_rects(w, (s.max.x, w.max.x), false, true)
+    } else {
+        band_rects(w, (w.min.x, s.min.x), true, true)
     }
 }
 
@@ -167,10 +207,11 @@ impl ShotrApp {
         );
         self.sidebar_column(ui, shell);
 
-        // The card overhangs the top and bottom left corners, so the horizontal
-        // bands start past it — its own top edge is where the window controls
-        // live, and a resize band there would swallow them.
-        resize_bands(ui, shell.window, shell.sidebar.max.x, true);
+        // The card overhangs two of the frame's corners, so the horizontal bands
+        // stop short of it and the diagonal grabs go on the other two — its own
+        // top edge is where the window controls live, and a resize band there
+        // would swallow them.
+        resize_bands(ui, resize_band_rects(shell));
     }
 
     // ------------------------------------------------------------- the frame
@@ -209,21 +250,56 @@ impl ShotrApp {
     }
 }
 
-/// The grab bands along the window edges.
+/// The six invisible grab bands that stand in for a resize border, in the order
+/// they are allocated.
 ///
-/// Placed last, so they are on top of everything and a drag near the edge
-/// resizes rather than draws.
+/// Pure for the same reason [`layout`] is: a band on the wrong edge does not
+/// fail, it simply never fires, and a corner that has quietly stopped resizing
+/// is not something a compile or a glance at the window would show.
 ///
-/// `inner_x` is where the top and bottom bands start, and `west` whether the
-/// left edge gets one at all. Both windows that draw their own chrome have a
-/// card in the way of those edges, and the card wants the clicks: in the editor
-/// it overhangs the top and bottom left corners, and in Preferences it covers
-/// the left edge outright.
-pub(crate) fn resize_bands(ui: &mut egui::Ui, w: egui::Rect, inner_x: f32, west: bool) {
+/// `free` is the stretch of the top and bottom edges no card is sitting on, as
+/// a plain span — the 16px corner is reserved out of it here, so no caller has
+/// to know that constant. `corners_left` puts the two diagonal grabs on the
+/// frame's left corners instead of its right, and `west` says whether the left
+/// edge gets a band at all. Both windows that draw their own chrome have a card
+/// in the way of some of this, and the card wants the clicks: the editor's
+/// overhangs two corners and carries the window controls on its own top edge,
+/// and Preferences' covers the left edge outright.
+pub(crate) fn band_rects(
+    w: egui::Rect,
+    free: (f32, f32),
+    corners_left: bool,
+    west: bool,
+) -> [(egui::Rect, egui::ResizeDirection, egui::CursorIcon); 6] {
+    use egui::CursorIcon as C;
     use egui::ResizeDirection as D;
-    let inner_x = inner_x.min(w.max.x - RESIZE_CORNER);
 
-    let bands: [(egui::Rect, D, egui::CursorIcon); 6] = [
+    let (corner_x, north, south) = if corners_left {
+        (
+            w.min.x,
+            (D::NorthWest, C::ResizeNorthWest),
+            (D::SouthWest, C::ResizeSouthWest),
+        )
+    } else {
+        (
+            w.max.x - RESIZE_CORNER,
+            (D::NorthEast, C::ResizeNorthEast),
+            (D::SouthEast, C::ResizeSouthEast),
+        )
+    };
+    let edge_min = if corners_left {
+        free.0.max(w.min.x + RESIZE_CORNER)
+    } else {
+        free.0
+    };
+    let edge_max = if corners_left {
+        free.1
+    } else {
+        free.1.min(w.max.x - RESIZE_CORNER)
+    }
+    .max(edge_min);
+
+    [
         (
             egui::Rect::from_min_max(
                 egui::pos2(w.min.x, w.min.y + RESIZE_CORNER),
@@ -233,7 +309,7 @@ pub(crate) fn resize_bands(ui: &mut egui::Ui, w: egui::Rect, inner_x: f32, west:
                 ),
             ),
             D::West,
-            egui::CursorIcon::ResizeWest,
+            C::ResizeWest,
         ),
         (
             egui::Rect::from_min_max(
@@ -241,42 +317,51 @@ pub(crate) fn resize_bands(ui: &mut egui::Ui, w: egui::Rect, inner_x: f32, west:
                 egui::pos2(w.max.x, w.max.y - RESIZE_CORNER),
             ),
             D::East,
-            egui::CursorIcon::ResizeEast,
+            C::ResizeEast,
         ),
         (
             egui::Rect::from_min_max(
-                egui::pos2(inner_x, w.min.y),
-                egui::pos2(w.max.x - RESIZE_CORNER, w.min.y + RESIZE_BAND),
+                egui::pos2(edge_min, w.min.y),
+                egui::pos2(edge_max, w.min.y + RESIZE_BAND),
             ),
             D::North,
-            egui::CursorIcon::ResizeNorth,
+            C::ResizeNorth,
         ),
         (
             egui::Rect::from_min_max(
-                egui::pos2(inner_x, w.max.y - RESIZE_BAND),
-                egui::pos2(w.max.x - RESIZE_CORNER, w.max.y),
+                egui::pos2(edge_min, w.max.y - RESIZE_BAND),
+                egui::pos2(edge_max, w.max.y),
             ),
             D::South,
-            egui::CursorIcon::ResizeSouth,
+            C::ResizeSouth,
         ),
         (
             egui::Rect::from_min_max(
-                egui::pos2(w.max.x - RESIZE_CORNER, w.max.y - RESIZE_CORNER),
-                w.max,
+                egui::pos2(corner_x, w.max.y - RESIZE_CORNER),
+                egui::pos2(corner_x + RESIZE_CORNER, w.max.y),
             ),
-            D::SouthEast,
-            egui::CursorIcon::ResizeSouthEast,
+            south.0,
+            south.1,
         ),
         (
             egui::Rect::from_min_max(
-                egui::pos2(w.max.x - RESIZE_CORNER, w.min.y),
-                egui::pos2(w.max.x, w.min.y + RESIZE_CORNER),
+                egui::pos2(corner_x, w.min.y),
+                egui::pos2(corner_x + RESIZE_CORNER, w.min.y + RESIZE_CORNER),
             ),
-            D::NorthEast,
-            egui::CursorIcon::ResizeNorthEast,
+            north.0,
+            north.1,
         ),
-    ];
+    ]
+}
 
+/// Allocate those bands and turn a drag on one into a resize.
+///
+/// Allocated last, so they are on top of everything and a drag near the edge
+/// resizes rather than draws.
+pub(crate) fn resize_bands(
+    ui: &mut egui::Ui,
+    bands: [(egui::Rect, egui::ResizeDirection, egui::CursorIcon); 6],
+) {
     for (i, (rect, dir, cursor)) in bands.into_iter().enumerate() {
         if rect.width() <= 0.0 || rect.height() <= 0.0 {
             continue;
@@ -328,6 +413,11 @@ impl ShotrApp {
     /// macOS gets Apple's lights on the left; everywhere else gets that
     /// platform's own controls on the right. Shipping the lights on Windows
     /// would be one desktop's chrome pasted onto another.
+    ///
+    /// Neither branch needs to know which side the card is on, and that is not
+    /// luck: each lays its controls out from the end of the strip that its
+    /// platform puts them at, and [`CARD_ON_LEFT`] has already moved the card
+    /// so that end *is* the window's outer corner.
     #[cfg(target_os = "macos")]
     fn window_controls(&mut self, ui: &mut egui::Ui, strip: egui::Rect) {
         let mut x = strip.min.x + 14.0 + theme::LIGHT_D / 2.0;
@@ -1504,25 +1594,144 @@ mod tests {
         );
     }
 
-    /// The card overlaps the frame's left edge, but the picture must never be
-    /// underneath it — that is what the 20 px of padding buys.
+    /// The card overlaps one vertical edge of the frame, but the picture must
+    /// never be underneath it — that is what the 20 px of padding buys.
     #[test]
     fn the_picture_column_starts_clear_of_the_card() {
         let s = window(1280.0, 820.0);
+        if CARD_ON_LEFT {
+            assert_eq!(
+                s.sidebar.min.x, s.window.min.x,
+                "the card must overlap the frame, not sit beside it"
+            );
+            assert_eq!(
+                s.sidebar.max.x - s.canvas.min.x,
+                theme::OVERHANG_H,
+                "the canvas fill must tuck under the card, or its rounded corners show a seam"
+            );
+            assert_eq!(
+                s.clear_of_card(s.canvas).min.x,
+                s.sidebar.max.x,
+                "a shot drawn under the card would be clipped by it"
+            );
+        } else {
+            assert_eq!(
+                s.sidebar.max.x, s.window.max.x,
+                "the card must overlap the frame, not sit beside it"
+            );
+            assert_eq!(
+                s.canvas.max.x - s.sidebar.min.x,
+                theme::OVERHANG_H,
+                "the canvas fill must tuck under the card, or its rounded corners show a seam"
+            );
+            assert_eq!(
+                s.clear_of_card(s.canvas).max.x,
+                s.sidebar.min.x,
+                "a shot drawn under the card would be clipped by it"
+            );
+        }
+    }
+
+    /// The card carries the window controls, so it has to hang on the side that
+    /// platform puts them. Getting this backwards leaves — ▢ ✕ stranded in
+    /// mid-window, which reads as a second titlebar floating over the picture.
+    #[test]
+    fn the_card_hangs_on_the_side_the_window_controls_belong() {
         assert_eq!(
-            s.sidebar.min.x, s.window.min.x,
-            "the card must overlap the frame, not sit beside it"
+            CARD_ON_LEFT,
+            cfg!(target_os = "macos"),
+            "the card follows the window controls: left for Apple's lights, right for — ▢ ✕"
         );
+        let s = window(1280.0, 820.0);
+        let flush = if CARD_ON_LEFT {
+            s.sidebar.min.x == s.window.min.x
+        } else {
+            s.sidebar.max.x == s.window.max.x
+        };
+        assert!(flush, "the strip that holds the controls is not on a window edge");
+    }
+
+    /// The four corners of the window each have to be draggable *somehow*, and
+    /// two of them are the diagonal grabs. Those follow the card to the opposite
+    /// side, and getting that backwards costs nothing at compile time and shows
+    /// up only as a corner that has silently stopped resizing.
+    #[test]
+    fn the_diagonal_grabs_sit_away_from_the_card() {
+        use egui::ResizeDirection as D;
+        let s = window(1280.0, 820.0);
+        let bands = resize_band_rects(s);
+        let diagonals: Vec<D> = bands
+            .iter()
+            .map(|(_, d, _)| *d)
+            .filter(|d| matches!(d, D::NorthEast | D::SouthEast | D::NorthWest | D::SouthWest))
+            .collect();
+        assert_eq!(diagonals.len(), 2, "a window has two free corners to grab");
+
+        let want = if CARD_ON_LEFT {
+            [D::SouthEast, D::NorthEast]
+        } else {
+            [D::SouthWest, D::NorthWest]
+        };
         assert_eq!(
-            s.sidebar.max.x - s.canvas.min.x,
-            theme::OVERHANG_H,
-            "the canvas fill must tuck under the card, or its rounded corners show a seam"
+            diagonals.as_slice(),
+            want.as_slice(),
+            "the diagonal grabs are on the corners the card is covering, so they never fire"
         );
-        assert_eq!(
-            s.clear_of_card(s.canvas).min.x,
-            s.sidebar.max.x,
-            "a shot drawn under the card would be clipped by it"
-        );
+
+        for (rect, dir, _) in bands {
+            if matches!(dir, D::NorthEast | D::SouthEast | D::NorthWest | D::SouthWest) {
+                assert!(
+                    rect.intersect(s.sidebar).width() <= 0.0,
+                    "{dir:?} overlaps the card, whose own edges are the drag strip"
+                );
+            }
+        }
+    }
+
+    /// The horizontal grabs must stop at the card. Running one across its top
+    /// edge would swallow the clicks meant for — ▢ ✕; across its bottom edge it
+    /// would grab the overhang that is standing on the user's desktop.
+    #[test]
+    fn the_edge_grabs_stop_at_the_card() {
+        for (w, h) in [(1280.0_f32, 820.0_f32), (900.0, 560.0), (2560.0, 1400.0)] {
+            let s = window(w, h);
+            for (rect, dir, _) in resize_band_rects(s) {
+                if !matches!(dir, egui::ResizeDirection::North | egui::ResizeDirection::South) {
+                    continue;
+                }
+                let over = rect.intersect(s.sidebar);
+                assert!(
+                    over.width() <= 0.0,
+                    "{w}x{h}: the {dir:?} band runs {}px across the card",
+                    over.width()
+                );
+                assert!(
+                    rect.width() > 0.0,
+                    "{w}x{h}: the {dir:?} band vanished — that edge cannot be grabbed at all"
+                );
+            }
+        }
+    }
+
+    /// Whichever side it is on, the card must never eat the picture column: the
+    /// bars have to keep a usable width or the top bar's buttons pile up.
+    #[test]
+    fn the_picture_column_survives_the_card_swapping_sides() {
+        for (w, h) in [(1280.0_f32, 820.0_f32), (900.0, 560.0), (2560.0, 1400.0)] {
+            let s = window(w, h);
+            let bar = s.clear_of_card(s.topbar);
+            assert!(
+                bar.width() > 0.0,
+                "{w}x{h}: the card left the top bar nothing to draw in"
+            );
+            assert!(
+                s.window.contains_rect(egui::Rect::from_x_y_ranges(
+                    bar.x_range(),
+                    s.window.y_range()
+                )),
+                "{w}x{h}: the visible part of the top bar escaped the frame"
+            );
+        }
     }
 
     /// Top bar, canvas and status bar have to tile the frame exactly. A gap
