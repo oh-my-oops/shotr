@@ -12,6 +12,8 @@ mod picker_hud;
 pub(crate) mod shell;
 mod sidebar;
 pub(crate) mod theme;
+#[cfg(target_os = "windows")]
+mod win_shape;
 
 use ab_glyph::FontArc;
 use eframe::egui;
@@ -333,6 +335,12 @@ pub struct ShotrApp {
     pub(crate) status: String,
     pub(crate) clipboard: Option<arboard::Clipboard>,
 
+    /// The window shape last handed to Windows, which presents this window
+    /// opaque and so has to have the margin clipped away rather than made
+    /// transparent. See [`win_shape`].
+    #[cfg(target_os = "windows")]
+    win_clip: win_shape::Clip,
+
     /// True while the window covers the screen for region picking.
     pub(crate) picking_fullscreen: bool,
     /// Whether the picker has stopped the world. False until the pointer goes
@@ -496,6 +504,8 @@ impl ShotrApp {
             shown_zoom: 100,
             status: String::new(),
             clipboard: arboard::Clipboard::new().ok(),
+            #[cfg(target_os = "windows")]
+            win_clip: win_shape::Clip::default(),
             picking_fullscreen: matches!(start, Start::Picker(_)),
             frozen: false,
             picker_live: matches!(start, Start::Picker(_)),
@@ -1301,7 +1311,10 @@ impl ShotrApp {
 }
 
 impl eframe::App for ShotrApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    // `frame` is only read on Windows, where the window has to be clipped to
+    // the shape it paints — see [`win_shape`].
+    #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
 
         // The selection has just been made in shotr's own picker, and `--copy`
@@ -1415,6 +1428,20 @@ impl eframe::App for ShotrApp {
         } else {
             self.shell_ui(ui, &ctx);
         }
+
+        // Windows presents this window opaque whatever alpha it is asked for, so
+        // the margin around the frame has to be cut out of the window rather
+        // than seen through. The picker gets no clip: it paints every pixel.
+        //
+        // [`shell::layout`] is pure and trivial, so it is asked again here
+        // rather than threaded out of `shell_ui`, which would put the window
+        // handle in a second place.
+        #[cfg(target_os = "windows")]
+        self.win_clip.follow(
+            frame,
+            (!self.picking_fullscreen)
+                .then(|| (shell::layout(ui.max_rect()), ctx.pixels_per_point())),
+        );
 
         // Selecting a region is what turns the fullscreen picker into the editor.
         if self.picking_fullscreen && self.mode == Mode::Edit {

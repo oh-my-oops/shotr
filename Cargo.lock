@@ -4113,6 +4113,7 @@ dependencies = [
  "objc2-core-foundation",
  "objc2-core-graphics",
  "ocrs",
+ "raw-window-handle",
  "regex",
  "rfd",
  "rten",
@@ -4123,6 +4124,7 @@ dependencies = [
  "ureq",
  "wayland-client",
  "wayland-protocols",
+ "windows-sys 0.61.2",
  "winit",
  "xcap",
 ]
