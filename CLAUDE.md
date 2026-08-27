@@ -9,7 +9,7 @@ dependency — a checkout plus a Rust toolchain is the whole setup.
 ## Commands
 
 ```bash
-cargo test                   # 341 tests, all fast; no network, no GPU, no display
+cargo test                   # 338 tests, all fast; no network, no GPU, no display
 cargo clippy --all-targets   # must be zero warnings
 cargo run -- --capture       # region picker
 cargo run -- --open FILE     # straight to the editor
@@ -102,7 +102,6 @@ src/
     mod.rs          application state and the eframe entry point
     shell.rs        the editor's own window: frame, overhanging sidebar card,
                     tool pill, top bar, status bar, drag and resize
-    win_shape.rs      └─ clip the window to that shape          (Windows only)
     controls.rs       └─ the controls the tool pill's options row is built from
     canvas.rs       the central image area and all pointer interaction
     sidebar.rs      what goes inside the sidebar card
@@ -140,46 +139,45 @@ overlaps it. The two are not one widget with a parameter. What they do share is
 edges to leave alone, because in both windows a card is sitting on one and wants
 the clicks. Preferences gives up west resizing entirely for that reason.
 
-**Windows presents this window opaque, so on Windows the margin is cut out of
-the window rather than seen through.** All three settings above are asked for
-there and the platform still refuses: winit does its part —
-`DwmEnableBlurBehindWindow` with an empty region, so the HWND is set up for
-per-pixel alpha — but the framebuffer reaches the screen through WGL, where
-glutin maps "transparent" onto `WGL_TRANSPARENT_ARB`. That is overlay
-colour-keying, not an alpha channel. Measured: with `clear_color` set to *blue*
-at alpha 0, all four sides of the 16px margin came back `#0000FF` on a captured
-1320×860 window. With the real clear colour that blue is black, and it reads as
-a border the app drew — which sends you to `theme` and `shell`, where nothing is
-wrong.
+**On Windows those three settings are not enough: the graphics backend decides
+whether the window can be transparent at all.** All three are asked for there
+and the 16px margin still came back opaque black, reading as a border the app
+drew — which sends you to `theme` and `shell`, where nothing is wrong. Two lines
+in `app::native_options` fix it, both load-bearing, neither failing loudly
+without the other.
 
-Changing renderer would not have been enough on its own, which is worth knowing
-before reaching for it: wgpu's DX12 backend offers only
-`CompositeAlphaMode::Opaque` for a swapchain built from an HWND
-(`wgpu-hal` `dx12/adapter.rs`), and transparency there needs a DirectComposition
-visual — `Dx12SwapchainKind::DxgiFromVisual`, which is opt-in.
+`Backends::DX12`, because DirectComposition is a DX12 notion. Left to choose,
+wgpu takes Vulkan here, and `VkWin32Surface` offers opaque composite alpha only.
+And `Dx12SwapchainKind::DxgiFromVisual`, because DX12 alone is still opaque: a
+DXGI swapchain built straight from an HWND reports `CompositeAlphaMode::Opaque`
+and nothing else (`wgpu-hal` `dx12/adapter.rs`). The alpha survives only over a
+DirectComposition visual, which is opt-in.
 
-So `app::win_shape` hands the window a *region* instead: the frame's rounded
-rectangle united with the card's, and the pixels that were black stop belonging
-to the window at all. No alpha required. Three things about it are load-bearing.
-The region is shrunk one pixel inside the painted shape, because a region is a
-1-bit mask over an antialiased frame and a half-covered pixel it kept would show
-the clear colour — the very black being removed. It is only replaced when the
-shape actually changes, since `SetWindowRgn` repaints the whole window and doing
-that every frame is a flicker. And the fullscreen picker gets *no* region: it
-paints every pixel it is given, and clipping it would crop the selection.
+Measured, since none of it errors: pinned to Vulkan the margin was `#000000`
+everywhere; with both lines, all 13760 pixels of a 16×860 margin strip match the
+desktop behind it exactly — checked by photographing that strip, moving the
+window away, and photographing the same screen coordinates again. A 6× crop of
+the frame's corner is a smooth alpha ramp.
 
-The cost is that those corners are aliased on Windows where every other platform
-antialiases them, which is what a 1-bit clip buys. Verified on the machine, not
-inferred: `GetWindowRgn` returns `COMPLEXREGION` and `GetRgnBox` tracks the
-window through 1000×620, 1700×1000 and 900×560, the picker reports no region at
-all, and a 6× crop of both left-hand corners shows the desktop through them with
-no dark fringe.
+The cost is that a machine with no DX12 adapter gets no window at all rather
+than an opaque one. That is the honest trade for a window whose entire frame is
+this shape.
 
-Preferences has the same margin on its left edge (`prefs_ui::shell::MARGIN_LEFT`)
-and is *not* clipped yet, so it still shows a black strip there. And `pin`'s
-whole premise — a translucent tint over the desktop, because winit has no
-`set_opacity` — cannot work on Windows at all for this same reason; a region
-cannot help, since that window needs partial alpha rather than a silhouette.
+Do not go looking for `glow` in this: eframe 0.34's default features enable
+`wgpu` and *not* `glow`, so shotr has only ever had the one backend. Reading
+eframe's glow/WGL path and concluding that `WGL_TRANSPARENT_ARB` was the culprit
+cost an afternoon and produced a working but unnecessary fix — a `SetWindowRgn`
+clip to the frame-plus-card silhouette, which removes the black by taking those
+pixels out of the window instead. That works, at the price of aliased corners,
+because a window region is a 1-bit mask over an antialiased frame. It is in the
+history as the fallback and was deleted rather than kept beside this: two
+mechanisms for one window is what the rest of this file keeps warning about.
+
+Preferences and `pin` are fixed by those same two lines without knowing it:
+every window in the process goes through `native_options`, so all three get the
+alpha. Worth knowing before making the backend choice per window — `pin`'s whole
+premise is a translucent tint over the desktop, because winit has no
+`set_opacity`, and on Windows that premise only holds while this stays global.
 
 **A transparent window is composited away, so shotr does not have to be gone
 to stay out of its own shot.** Measured on Plasma X11: with the picker up and
@@ -1125,7 +1123,8 @@ GPLv2 direction — is a licensing decision, not a routine `cargo add`.
 | Single instance | unix socket | named pipe | unix socket |
 | Editor window controls | drawn: — ▢ ✕, right of the strip | same | Apple's lights, left of the strip |
 | Editor sidebar card | right edge of the frame | same | left edge |
-| Editor window transparency | yes, given a compositor | no — the window is clipped to its shape | yes |
+| Editor window transparency | yes, given a compositor | yes, over DirectComposition | yes |
+| Graphics backend | wgpu, whatever it picks | wgpu pinned to DX12 | wgpu |
 | Capture hotkey | the desktop binds `shotr --capture` | the desktop binds it | shotr binds it, in Preferences |
 | Screen recording grant | — | — | TCC, per bundle |
 | OCR (Vietnamese) | tesseract | tesseract if installed | tesseract if installed |

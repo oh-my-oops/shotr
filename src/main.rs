@@ -352,14 +352,12 @@ fn main() -> eframe::Result {
     // asked for at creation, and the picker becomes the editor without being
     // recreated — so both branches ask for it.
     //
-    // Transparency is a request, not a guarantee, and it is refused in two
-    // places. An X11 session with no compositor running has no way to honour
-    // it, and there the margin around the frame reads as black rather than as
-    // the desktop. Windows refuses it too, for a reason of its own that no
-    // amount of asking fixes — `app::win_shape` measures it and answers it by
-    // clipping the margin out of the window instead. The request stays in both
-    // branches regardless: Wayland and macOS need it, and it costs nothing
-    // where it is ignored.
+    // Transparency is a request, not a guarantee: an X11 session with no
+    // compositor running has no way to honour it, and there the margin around
+    // the frame will read as black rather than as the desktop. Windows needs
+    // more than the request too — it needs the graphics backend chosen in
+    // `app::native_options`, because most Windows surfaces cannot present an
+    // alpha channel at all.
     let viewport = if matches!(start, Start::Picker(_)) {
         egui::ViewportBuilder::default()
             .with_decorations(false)

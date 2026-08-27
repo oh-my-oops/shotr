@@ -167,10 +167,6 @@ pub(crate) const STATUSBAR_H: f32 = 32.0;
 /// It is exactly [`OVERHANG_V`] and no more, because every pixel of it is
 /// transparent window: it swallows clicks meant for whatever is behind, and
 /// anything painted into it is read as chrome the app has drawn around itself.
-///
-/// On Windows it is not transparent but *absent*: `app::win_shape` cuts it out
-/// of the window, because that platform presents this window opaque whatever
-/// alpha it is asked for.
 pub(crate) const SHELL_MARGIN: f32 = OVERHANG_V;
 
 /// The window casts no shadow of its own, and neither does the card.

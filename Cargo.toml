@@ -42,17 +42,6 @@ wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 tray-icon = { version = "0.24.2", default-features = false }
 winit = "0.30.13"
 
-# Windows-only: the editor's window is clipped to the shape it paints, because
-# Windows presents this window opaque no matter what alpha it is asked for — see
-# `app/win_shape.rs`. `SetWindowRgn` and three GDI calls is the whole of it.
-#
-# Not a new build: eframe pulls raw-window-handle in and winit pulls windows-sys
-# in, so these lines only make transitive dependencies declared ones. MIT or
-# Apache-2.0, and both combine into GPL-3.0 in the direction this needs.
-[target.'cfg(target_os = "windows")'.dependencies]
-raw-window-handle = "0.6"
-windows-sys = { version = "0.61", features = ["Win32_Graphics_Gdi"] }
-
 # macOS-only: global capture hotkeys. Linux does not need this — COSMIC and
 # GNOME already bind a command to a key, and this crate's Linux path is X11 only
 # regardless. Windows could use it, but nothing calls it there yet.
