@@ -8,6 +8,7 @@ mod canvas;
 mod controls;
 pub(crate) mod icons;
 mod ocr_job;
+mod picker_hud;
 pub(crate) mod shell;
 mod sidebar;
 pub(crate) mod theme;
@@ -217,6 +218,10 @@ pub struct ShotrApp {
     pub(crate) sel_start: Option<egui::Pos2>,
     pub(crate) sel_rect: Option<egui::Rect>,
     pub(crate) crop_px: Option<[u32; 4]>,
+    /// The loupe's magnified patch, reused frame to frame. Created once and
+    /// written with `set`: a fresh `load_texture` per pointer move would mint a
+    /// texture every frame and free none of them.
+    pub(crate) loupe_tex: Option<egui::TextureHandle>,
 
     // Windows as they were at capture time, for the hover-to-pick overlay.
     pub(crate) windows: Vec<crate::winlist::WindowEntry>,
@@ -427,6 +432,7 @@ impl ShotrApp {
             sel_start: None,
             sel_rect: None,
             crop_px: None,
+            loupe_tex: None,
             windows: Vec::new(),
             hover_window: None,
             source,

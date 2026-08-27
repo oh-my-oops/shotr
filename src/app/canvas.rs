@@ -1,11 +1,11 @@
 //! The central canvas: region/window picking in Select mode, and the beautified
 //! preview in Edit mode.
 
-use crate::i18n::t;
+use crate::i18n::{t, tf};
 
 use eframe::egui;
 
-use super::{OcrMode, PickMode, ShotrApp, Source, Zoom};
+use super::{OcrMode, PickMode, ShotrApp, Source, Zoom, picker_hud};
 use crate::annotate::{Head, Layer, TextAlign, Tool};
 use crate::settings::Background;
 
@@ -79,7 +79,7 @@ impl ShotrApp {
         // screen" or "tap for a window" here would offer two things the button
         // being down has already ruled out.
         let text = match self.pick_mode {
-            PickMode::Region => t("Space: hold to move it   ·   Esc: cancel"),
+            PickMode::Region => t("Space: hold to move it   ·   C: copy the colour   ·   Esc: cancel"),
             // Two different gestures, so two different lines. Telling someone
             // to click "in the list" when there is no list on screen sends
             // them looking for one.
@@ -180,17 +180,108 @@ impl ShotrApp {
             );
             p.image(raw_tex.id(), sel, su, egui::Color32::WHITE);
             draw_border(p, sel, accent_stroke());
-
-            // The readout reads `crop_px` rather than measuring the rectangle
-            // again: it has to promise the size you are about to get, and two
-            // derivations of one number drift by a pixel at some scales. Below
-            // the 4px floor `crop_px` is `None`, and there is nothing to
-            // promise — which is also when no crop would happen.
-            if let Some([_, _, w, h]) = self.crop_px {
-                let at = ui.ctx().pointer_latest_pos().unwrap_or(sel.right_bottom());
-                paint_size_badge(p, at, w, h, img_rect);
-            }
         }
+
+        self.paint_pointer_hud(ui, img_rect);
+
+        // Only once the world has stopped is there a pixel to name. While the
+        // picker is live `capture_full` holds the shot from *before* it opened.
+        if self.picking_fullscreen
+            && self.frozen
+            && ui.input(|i| super::plain_key(&i.events, egui::Key::C))
+        {
+            self.copy_colour_under_pointer(ui, img_rect);
+        }
+    }
+
+    /// The loupe, the colour it reads, and the size of the pending crop — one
+    /// block under the pointer so they cannot overlap each other.
+    ///
+    /// The loupe waits for `frozen`, and both halves of that matter. The shot is
+    /// only taken when the button goes down, so before then `capture_full` is
+    /// the desktop as it was *before* the picker opened and magnifying it would
+    /// show pixels that are no longer there. And a live picker is a transparent
+    /// window: painting a disc into it makes it opaque where the disc is, so the
+    /// loupe would be composited into the very shot it is helping to aim — the
+    /// same reason the hint line waits.
+    fn paint_pointer_hud(&mut self, ui: &mut egui::Ui, img_rect: egui::Rect) {
+        let Some(at) = ui.ctx().pointer_latest_pos() else {
+            return;
+        };
+        let loupe = self.picking_fullscreen && self.frozen;
+
+        // The size reads `crop_px` rather than measuring the rectangle again: it
+        // has to promise the size you are about to get, and two derivations of
+        // one number drift by a pixel at some scales. Below the 4px floor
+        // `crop_px` is `None`, and there is nothing to promise — which is also
+        // when no crop would happen.
+        let size = self
+            .crop_px
+            .map(|[_, _, w, h]| badge_galley(ui.painter(), format!("{w} × {h}")));
+        let centre = self.pointer_pixel(at, img_rect);
+        let colour = loupe.then(|| badge_galley(ui.painter(), picker_hud::hex_at(&self.capture_full, centre)));
+        if size.is_none() && !loupe {
+            return;
+        }
+
+        let mut block = egui::Vec2::ZERO;
+        let mut stack = |s: egui::Vec2| {
+            block.x = block.x.max(s.x);
+            block.y += s.y + BADGE_GAP;
+        };
+        if loupe {
+            stack(egui::Vec2::splat(picker_hud::LOUPE_DIAMETER));
+        }
+        for g in [size.as_ref(), colour.as_ref()].into_iter().flatten() {
+            stack(badge_size(g));
+        }
+        block.y -= BADGE_GAP;
+
+        let placed = badge_rect(at, block, img_rect);
+        let mut y = placed.min.y;
+        let mut centred = |h: f32, w: f32| {
+            let at = egui::pos2(placed.min.x + (block.x - w) / 2.0, y);
+            y += h + BADGE_GAP;
+            at
+        };
+        if loupe {
+            let d = picker_hud::LOUPE_DIAMETER;
+            let disc = egui::Rect::from_min_size(centred(d, d), egui::Vec2::splat(d));
+            picker_hud::paint_loupe(ui, &mut self.loupe_tex, &self.capture_full, centre, disc);
+        }
+        for g in [size, colour].into_iter().flatten() {
+            let s = badge_size(&g);
+            let at = centred(s.y, s.x);
+            paint_badge(ui.painter(), at, g);
+        }
+    }
+
+    /// The captured pixel the pointer is over.
+    fn pointer_pixel(&self, at: egui::Pos2, img_rect: egui::Rect) -> (u32, u32) {
+        let (w, h) = (self.capture_full.width(), self.capture_full.height());
+        let (x, y) = picker_hud::capture_px(clamp_pos(at, img_rect), img_rect, w, h);
+        (picker_hud::px_index(x, w), picker_hud::px_index(y, h))
+    }
+
+    /// Put the colour under the pointer on the clipboard.
+    ///
+    /// Through the app's own long-lived `Clipboard` rather than a fresh one: on
+    /// Wayland the process that set the clipboard has to stay alive to serve it,
+    /// and a handle dropped at the end of this function would take the colour
+    /// with it.
+    fn copy_colour_under_pointer(&mut self, ui: &egui::Ui, img_rect: egui::Rect) {
+        let Some(at) = ui.ctx().pointer_latest_pos() else {
+            return;
+        };
+        let hex = picker_hud::hex_at(&self.capture_full, self.pointer_pixel(at, img_rect));
+        let Some(cb) = self.clipboard.as_mut() else {
+            self.status = t("Cannot reach the clipboard").into();
+            return;
+        };
+        self.status = match cb.set_text(hex.clone()) {
+            Ok(()) => tf("Copied the colour {hex}", &[("hex", &hex)]),
+            Err(_) => t("Cannot reach the clipboard").into(),
+        };
     }
 
     /// Window picking is a list, not a hover-over-the-desktop overlay.
@@ -1921,21 +2012,37 @@ fn badge_rect(at: egui::Pos2, size: egui::Vec2, bounds: egui::Rect) -> egui::Rec
     ))
 }
 
-/// The pixel size of the pending crop, following the pointer.
+const BADGE_PAD: egui::Vec2 = egui::vec2(8.0, 4.0);
+/// Between the pieces stacked under the pointer.
+const BADGE_GAP: f32 = 6.0;
+
+/// Lay a badge's text out, so a caller can size the block before painting it.
 ///
-/// The selection frame alone cannot tell 800px from 1200, and this is the only
-/// thing on the picker that says what the capture will be — Apple's overlay
-/// keeps the same number under its crosshair for the whole drag.
-fn paint_size_badge(p: &egui::Painter, at: egui::Pos2, w: u32, h: u32, bounds: egui::Rect) {
-    const PAD: egui::Vec2 = egui::vec2(8.0, 4.0);
-    let galley = p.layout_no_wrap(
-        format!("{w} × {h}"),
+/// Split from [`paint_badge`] because the picker stacks several of these and has
+/// to know how tall the pile is before it knows where the pile goes.
+fn badge_galley(p: &egui::Painter, text: String) -> std::sync::Arc<egui::Galley> {
+    p.layout_no_wrap(
+        text,
         egui::FontId::proportional(12.0),
         egui::Color32::WHITE,
-    );
-    let rect = badge_rect(at, galley.size() + PAD * 2.0, bounds);
+    )
+}
+
+fn badge_size(galley: &egui::Galley) -> egui::Vec2 {
+    galley.size() + BADGE_PAD * 2.0
+}
+
+/// One badge: a dark chip with white text. The pixel size of the pending crop
+/// goes in one of these, and so does the colour under the loupe — one style for
+/// the picker rather than two that drift apart.
+///
+/// The selection frame alone cannot tell 800px from 1200, and the size badge is
+/// the only thing on the picker that says what the capture will be — Apple's
+/// overlay keeps the same number under its crosshair for the whole drag.
+fn paint_badge(p: &egui::Painter, at: egui::Pos2, galley: std::sync::Arc<egui::Galley>) {
+    let rect = egui::Rect::from_min_size(at, badge_size(&galley));
     p.rect_filled(rect, 5.0, egui::Color32::from_black_alpha(205));
-    p.galley(rect.min + PAD, galley, egui::Color32::WHITE);
+    p.galley(rect.min + BADGE_PAD, galley, egui::Color32::WHITE);
 }
 
 /// The camera that follows the pointer while a window is being chosen.

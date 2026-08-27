@@ -181,6 +181,32 @@ asked before the frame is laid out. It therefore trails by one frame, and starts
 `true` for a picker: beginning opaque would flash a panel-grey screen before
 turning transparent.
 
+**The loupe waits for `frozen`, and both halves of that reason matter.** It
+magnifies `capture_full`, and before the pointer goes down that image is the
+desktop as it was *before* the picker opened — a magnifier showing pixels that
+are no longer on the screen is worse than no magnifier, because it looks right.
+And a live picker is a transparent window: painting a disc into it makes it
+opaque where the disc is, so `shoot_under_the_picker` would composite the loupe
+into the very shot it is helping to aim. That is the same reason the hint line
+waits, and it is why the loupe helps place the *second* corner of a drag but
+cannot help place the first.
+
+**The loupe samples `capture_full`, never `raw_texture`.** The texture is the
+obvious source — already on the GPU, already being drawn — and it is wrong twice
+over: it carries `TextureOptions::LINEAR`, so magnifying it interpolates exactly
+the pixel boundaries a loupe exists to show, and `rebuild_raw_texture` puts it
+through `fit_texture`, which shrinks it whenever the stitched desktop outgrows
+`max_texture_side`. Both faults appear only on a large multi-monitor desktop,
+which is the case a loupe is most wanted on, and neither produces an error. The
+CPU image costs 225 pixel reads per frame.
+
+Note the pair `picker_hud::capture_px` and `picker_hud::px_index` while you are
+here. The first clamps to the image's *extent*, matching `rect_to_full_px`, which
+needs it because it takes a width by subtracting two corners; the second turns
+that into a pixel index, because the extent is one past the last column. Reading
+the extent as an index blanks the loupe and reports `#000000` in the bottom-right
+corner of the desktop, which reads as the capture having failed there.
+
 The desktop's own overlay — `org.freedesktop.portal.Screenshot` with
 `interactive: true` — was built and measured first, since it is what macOS does
 with `screencapture -i`. It works: COSMIC implements it, `zbus` is already in the
