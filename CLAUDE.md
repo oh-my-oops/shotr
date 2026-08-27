@@ -9,7 +9,7 @@ dependency — a checkout plus a Rust toolchain is the whole setup.
 ## Commands
 
 ```bash
-cargo test                   # 338 tests, all fast; no network, no GPU, no display
+cargo test                   # 342 tests, all fast; no network, no GPU, no display
 cargo clippy --all-targets   # must be zero warnings
 cargo run -- --capture       # region picker
 cargo run -- --open FILE     # straight to the editor
@@ -379,6 +379,28 @@ measured against the whole ring, so a mostly-transparent edge fails the 60% test
 without needing a threshold of its own. `inset_only_if_detected` then drops the
 frame, and the background shows through the margin — which is what a transparent
 window is supposed to look like.
+
+**Windows makes the same mistake with the opposite pixels: unpainted, not
+transparent.** `PrintWindow` fills a bitmap the window draws into, and a window
+does not draw its rounded corners or the invisible 8px resize border DWM adds
+around it — so those lines come back **opaque black**, which sails straight past
+the transparency rule above and wins the majority outright. Measured on a
+Windows Photos window: 1329×782 from xcap with flat-black lines 1 deep on the
+left and 8 on the right and bottom, `border_color` answering `#000000`, and the
+inset frame painted black around a window whose own chrome is `#232323`. The
+same run on a Windows Terminal Host had 2846 of 3472 ring pixels black.
+
+xcap does crop that border off, by the offset DWM reports — it just lands short.
+`winlist::trim_unpainted_edges` drops what is left, and it is deliberately at
+the capture rather than in the colour heuristic: four other windows measured on
+the same machine (File Explorer, Docker Desktop, CocCoc, PowerShell) had no such
+line on any edge, so trimming changes nothing for them, where moving the sample
+ring one pixel inwards changed CocCoc from "no frame" to "a dark frame".
+
+A line has to be flat black *across its whole length* to go, capped per edge, so
+the only real content that qualifies is a letterbox bar — which loses nothing.
+Dark is not black: terminals sit at `#0C0C0C` and `#1E1E1E` and are left alone,
+and there is a test per shade saying so.
 
 The inset frame is a *filled* rounded rectangle the shot then sits on top of, not
 a ring, which is why that black was not 17px of trim: every transparent pixel

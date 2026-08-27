@@ -195,8 +195,81 @@ fn xcap_capture(identifier: &str) -> Result<Option<RgbaImage>, String> {
     let img = target.capture_image().map_err(|e| e.to_string())?;
     let (w, h) = (img.width(), img.height());
     RgbaImage::from_raw(w, h, img.into_raw())
+        .map(trim_unpainted_edges)
         .map(Some)
         .ok_or_else(|| "Capture data is not a valid image".to_string())
+}
+
+/// How many unpainted lines to believe in, per edge.
+///
+/// The invisible resize border DWM adds is 8px, and measured on a Windows
+/// Photos capture the band was exactly that: 8 lines on the right and bottom,
+/// 1 on the left, 0 on top. Sitting on the boundary is no good on a scaled
+/// display, where xcap hands back the bitmap in physical pixels and 8 logical
+/// becomes 16, so the cap is doubled.
+///
+/// The headroom is safe because of what has to be true for a line to be
+/// dropped — flat black across its whole length. The only real content that
+/// qualifies is a letterbox bar, which loses nothing by being trimmed.
+#[cfg(not(target_os = "macos"))]
+const MAX_TRIM: u32 = 16;
+
+/// Drop the lines a window capture contains but the window never painted.
+///
+/// Windows composites a window's rounded corners and its invisible resize
+/// border itself, so the bitmap `PrintWindow` fills has lines the window never
+/// drew into — and they come back **opaque black** rather than transparent,
+/// which is why the transparency rule in [`crate::render::frame::border_color`]
+/// does not catch them. xcap crops that border off by the offset DWM reports,
+/// and on some windows it lands a pixel short.
+///
+/// One black line is nearly invisible on its own. What it wrecks is the inset
+/// frame's colour, which is sampled from the outermost ring: measured on a
+/// Windows Terminal Host capture, 2846 of 3472 ring pixels were `#000000`, so
+/// `border_color` answered black and the inset frame was painted black around a
+/// dark grey window — reading as a heavy border shotr had drawn round the shot.
+/// Four other windows measured on the same machine had no such line at all, so
+/// this changes nothing for them; that is why the fix is here, at the one place
+/// the artefact is produced, rather than in the colour heuristic.
+///
+/// A line has to be flat and black *all the way across* to be dropped. The
+/// tolerance is what survives xcap's own resample: it scales the bitmap with
+/// CatmullRom, so above 1× scaling the black is blended rather than exact.
+/// Measured at 1×, where it is exactly `#000000`.
+#[cfg(not(target_os = "macos"))]
+fn trim_unpainted_edges(img: RgbaImage) -> RgbaImage {
+    const TOL: u8 = 2;
+    let (w, h) = (img.width(), img.height());
+    if w <= MAX_TRIM * 2 || h <= MAX_TRIM * 2 {
+        return img;
+    }
+    let unpainted = |p: &image::Rgba<u8>| {
+        p.0[3] == u8::MAX && p.0[0] <= TOL && p.0[1] <= TOL && p.0[2] <= TOL
+    };
+    let row = |y: u32| (0..w).all(|x| unpainted(img.get_pixel(x, y)));
+    let col = |x: u32| (0..h).all(|y| unpainted(img.get_pixel(x, y)));
+
+    fn depth(mut line_is_unpainted: impl FnMut(u32) -> bool) -> u32 {
+        (0..MAX_TRIM)
+            .take_while(|i| line_is_unpainted(*i))
+            .count() as u32
+    }
+    let top = depth(row);
+    let bottom = depth(|i| row(h - 1 - i));
+    let left = depth(col);
+    let right = depth(|i| col(w - 1 - i));
+    if top + bottom + left + right == 0 {
+        return img;
+    }
+
+    // `crop_imm` clamps rather than failing, and a clamped miss is a 0×0 image
+    // that ends the process the moment it becomes a texture. The cap above
+    // makes this unreachable; the check is here so it stays unreachable.
+    let (nw, nh) = (w - left - right, h - top - bottom);
+    if nw == 0 || nh == 0 {
+        return img;
+    }
+    image::imageops::crop_imm(&img, left, top, nw, nh).to_image()
 }
 
 #[cfg(test)]
@@ -210,6 +283,90 @@ mod tests {
             identifier: "x".into(),
             bounds: None,
         }
+    }
+
+    /// Build a `body`-coloured image with `edges` unpainted lines on the left,
+    /// top and bottom — the shape a Windows Terminal Host capture came back in.
+    #[cfg(not(target_os = "macos"))]
+    fn capture_with_unpainted_edges(w: u32, h: u32, edges: u32, body: [u8; 3]) -> RgbaImage {
+        RgbaImage::from_fn(w, h, |x, y| {
+            if x < edges || y < edges || y >= h - edges {
+                image::Rgba([0, 0, 0, 255])
+            } else {
+                image::Rgba([body[0], body[1], body[2], 255])
+            }
+        })
+    }
+
+    /// The lines `PrintWindow` leaves behind have to go, because they are what
+    /// the inset frame's colour is sampled from: one black ring around a dark
+    /// grey window painted the whole frame black, reading as a heavy border
+    /// shotr had drawn round the shot.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn an_unpainted_edge_is_trimmed_and_stops_fooling_the_frame_colour() {
+        let shot = capture_with_unpainted_edges(200, 120, 1, [12, 12, 12]);
+        assert_eq!(
+            crate::render::frame::border_color(&shot, 10),
+            Some(image::Rgba([0, 0, 0, 255])),
+            "the untrimmed capture is the bug being fixed, so it must still reproduce"
+        );
+
+        let trimmed = trim_unpainted_edges(shot);
+        assert_eq!(
+            (trimmed.width(), trimmed.height()),
+            (199, 118),
+            "only the unpainted lines should go: one column on the left, one row top and bottom"
+        );
+        assert_eq!(
+            crate::render::frame::border_color(&trimmed, 10),
+            Some(image::Rgba([12, 12, 12, 255])),
+            "the inset frame must now take the window's own colour, not the artefact's black"
+        );
+    }
+
+    /// A window with nothing to trim must come back byte-identical, or this
+    /// quietly re-crops every screenshot on the platform.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_clean_capture_is_left_alone() {
+        let shot = capture_with_unpainted_edges(200, 120, 0, [232, 232, 232]);
+        let trimmed = trim_unpainted_edges(shot.clone());
+        assert_eq!(
+            shot.into_raw(),
+            trimmed.into_raw(),
+            "a capture with no unpainted edge was altered anyway"
+        );
+    }
+
+    /// Dark is not unpainted. Terminals sit at `#0C0C0C` and `#1E1E1E`, and
+    /// trimming those would eat real content a line at a time.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_genuinely_dark_window_keeps_every_line() {
+        for shade in [3u8, 12, 30] {
+            let shot = capture_with_unpainted_edges(200, 120, 0, [shade, shade, shade]);
+            let trimmed = trim_unpainted_edges(shot);
+            assert_eq!(
+                (trimmed.width(), trimmed.height()),
+                (200, 120),
+                "a window whose own colour is #{shade:02X}{shade:02X}{shade:02X} was trimmed as though it were unpainted"
+            );
+        }
+    }
+
+    /// An all-black capture must survive. `crop_imm` clamps rather than
+    /// failing, and a clamped miss is a 0×0 image that ends the process the
+    /// moment it becomes a texture.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn an_entirely_black_capture_is_not_trimmed_away() {
+        let shot = RgbaImage::from_pixel(40, 40, image::Rgba([0, 0, 0, 255]));
+        let trimmed = trim_unpainted_edges(shot);
+        assert!(
+            trimmed.width() > 0 && trimmed.height() > 0,
+            "an all-black capture was trimmed to nothing, which kills the process"
+        );
     }
 
     #[test]
