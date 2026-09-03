@@ -20,6 +20,23 @@ skipped in CI for months with the line scrolling past unread.
 against `~/.local/bin`, the `.deb` and `.rpm` against `/usr/bin`. Three copies
 of that file would have disagreed within a release.
 
+`install.sh` renders it a fourth way, into `~/.config/autostart`, so the tray is
+there at the next login — on by default, because on Linux the tray menu is the
+only door to capturing, opening a file or pasting, and an app that is not
+running cannot be reached at all. `--no-autostart` skips it, and on a re-install
+removes one that is already there; `--uninstall` takes it with everything else.
+
+Three keys differ from the launcher entry, and the script says why at the point
+it changes them. The one worth repeating here is `StartupNotify`: the daemon
+opens no window, so leaving it on makes the session wait for launch feedback
+that never comes. `install.sh` refuses to write the file at all if the template
+has stopped carrying that key, rather than inherit it silently.
+
+The packages deliberately ship no autostart entry. `install.sh` is one person
+installing for themselves; a `.deb` that dropped a file into `/etc/xdg/autostart`
+would start shotr for every account on the machine, which is not the same
+decision and not one a package should make on its own.
+
 ## Build dependencies
 
 Windows and macOS need a Rust toolchain and nothing else. Linux additionally

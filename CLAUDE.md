@@ -15,7 +15,9 @@ cargo run -- --capture       # region picker
 cargo run -- --open FILE     # straight to the editor
 cargo run -- --settings      # the Preferences window
 cargo run -- --history       # the hub: recent shots, open, paste
-./install.sh                 # build release, install to ~/.local/bin (Linux)
+./install.sh                 # build release, install to ~/.local/bin (Linux),
+                             # and start the tray with the session
+./install.sh --no-autostart  # …without the login item
 ./install.sh --uninstall
 
 cargo check --target x86_64-pc-windows-gnu   # needs mingw-w64-gcc
