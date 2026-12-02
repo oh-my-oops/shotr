@@ -13,7 +13,18 @@ Vietnamese — switch with the EN/VI buttons at the top of the sidebar.
 
 ## Install
 
-### Linux
+### From a release
+
+- **macOS** — `brew install --cask oh-my-oops/tap/shotr` (run
+  `brew tap oh-my-oops/tap && brew trust oh-my-oops/tap` once first), or the
+  `.dmg` from [Releases](https://github.com/oh-my-oops/shotr/releases).
+- **Ubuntu 24.04+, Debian 13, Fedora** — the `.deb` or `.rpm` from Releases, or
+  add the signed repository at [pkg.ohmyoops.org](https://pkg.ohmyoops.org) and
+  install `shotr` from it, so updates come with the rest of the system.
+- **Windows** — `shotr-X.Y.Z-setup.exe` or the `.zip` from Releases.
+- **Any other Linux** — the `.tar.gz`: unpack it and run `./install.sh`.
+
+### Linux, from source
 
 ```bash
 ./install.sh              # build and install into ~/.local/bin
@@ -22,9 +33,7 @@ Vietnamese — switch with the EN/VI buttons at the top of the sidebar.
 
 Then run `shotr`. It lives in the system tray — click the icon to capture.
 
-### Windows and macOS
-
-Grab a build from Releases, or make one:
+### Windows and macOS, from source
 
 ```bash
 bash packaging/build-windows.sh   # .zip, plus setup.exe when NSIS is present
