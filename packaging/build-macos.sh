@@ -81,8 +81,16 @@ mkdir -p "$STAGE"
 # signature applied above is the thing that must survive to the other machine.
 ditto "$APP" "$STAGE/$(basename "$APP")"
 ln -s /Applications "$STAGE/Applications"
-hdiutil create -volname "shotr" -srcfolder "$STAGE" -ov -format UDZO \
-    "dist/shotr-$VERSION-macos.dmg"
+# hdiutil fails now and then with "Resource busy" and succeeds when simply run
+# again — measured over SSH, where the release build runs: the retry went
+# through first time with nothing else changed. Three tries, then give up.
+for try in 1 2 3; do
+    hdiutil create -volname "shotr" -srcfolder "$STAGE" -ov -format UDZO \
+        "dist/shotr-$VERSION-macos.dmg" && break
+    [ "$try" = 3 ] && exit 1
+    echo "    hdiutil failed, trying again"
+    sleep 5
+done
 echo "==> Done: dist/shotr-$VERSION-macos.dmg"
 echo
 
