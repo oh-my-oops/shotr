@@ -1,3 +1,5 @@
+<p align="center"><img src=".github/icon.png" width="128" alt="shotr"></p>
+
 # shotr
 
 Take a screenshot and make it presentable: drop it on a gradient, round the
