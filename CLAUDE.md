@@ -21,6 +21,7 @@ cargo run -- --history       # the hub: recent shots, open, paste
 ./install.sh --uninstall
 
 cargo check --target x86_64-pc-windows-gnu   # needs mingw-w64-gcc
+scripts/release.sh vX.Y.Z --dry-run -y       # a release, built here; see /release
 ```
 
 Packaging lives in `packaging/` — see `packaging/README.md`.

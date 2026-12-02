@@ -1,14 +1,12 @@
 name: build
 
 on:
-  push:
-    tags: ["v*"]
-  # Publishing from the Releases page creates the tag too, so that one action
-  # fires both triggers. The concurrency group below is what keeps it to one
-  # build; without it the same tag would be built twice, in parallel, and both
-  # runs would upload to the same release.
-  release:
-    types: [published]
+  # Releases are cut on a developer's machine by scripts/release.sh, which also
+  # builds the macOS .dmg on a real Mac and publishes the Linux packages to
+  # pkg.ohmyoops.org. This workflow no longer reacts to tags or releases: it
+  # would build the same files a second time and upload them over the ones the
+  # script attached. It stays as the check on pull requests, and as a manual
+  # build when a machine is not at hand.
   workflow_dispatch:
   pull_request:
 
@@ -93,23 +91,3 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
-  release:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
-    runs-on: ubuntu-latest
-    permissions: { contents: write }
-    steps:
-      - uses: actions/download-artifact@v4
-        with: { path: dist, merge-multiple: true }
-      # `append_body`, not `body`: publishing from the Releases page means notes
-      # were written by hand, and replacing them would throw away the reason for
-      # doing it that way. Creating the release from a tag push does not loop
-      # back here — GitHub does not start a workflow from an event raised with
-      # the default GITHUB_TOKEN.
-      - uses: softprops/action-gh-release@v2
-        with:
-          files: dist/*
-          append_body: true
-          body: |
-            Unsigned. Windows and macOS will warn on first launch.
-            macOS: right-click the app and choose Open.

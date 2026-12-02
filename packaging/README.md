@@ -53,23 +53,32 @@ until a CI runner — which has none of them — tried to compile `libspa-sys`.
 
 ## Cutting a release
 
-`.github/workflows/release.yml` runs all three scripts on three runners and
-attaches everything in `dist/` to the GitHub release. Two ways in, both ending
-in the same place:
+`scripts/release.sh` cuts one from a developer's machine (the `/release` skill
+in `.claude/skills/release` walks through it):
 
 ```bash
-git tag v0.1.0 && git push origin v0.1.0
+scripts/release.sh v0.1.0 --dry-run -y   # build and test everything, publish nothing
+scripts/release.sh v0.1.0 -y             # tag, push, GitHub Release, pkg.ohmyoops.org
 ```
 
-or write the notes by hand on the Releases page and publish. That second route
-creates the tag as well, so one action fires both triggers — the `concurrency`
-group is what keeps it to a single build, and the workflow *appends* its
-unsigned-artefact warning instead of setting the body, so hand-written notes
-survive.
+It runs clippy and the tests, writes the version into `Cargo.toml`, tags, then
+calls the three scripts above: `build-linux.sh` inside an Ubuntu 24.04
+container, `build-windows.sh` here, `build-macos.sh` on a Mac over SSH
+(`MAC_HOST` in `~/.config/shotr/release.env`). The notes are the version's
+section of `CHANGELOG.md`.
 
-Bump `version` in `Cargo.toml` before tagging. Every script reads the version
-from there and none of them looks at the tag, so a tag ahead of `Cargo.toml`
-produces a `v0.2.0` release full of files named `0.1.0`.
+The Linux binary is built on Ubuntu 24.04 because it has the oldest glibc of the
+distributions served: a binary linked on a rolling distribution asks for symbols
+24.04 does not have and refuses to start there. The `.deb` and `.rpm` are then
+installed in a clean container of every distribution the shared repository
+serves, and only those that install and start are published there.
+
+`.github/workflows/build.yml` no longer reacts to tags or releases — it would
+build the same files again and upload them over the ones the script attached.
+It runs on pull requests, and by hand when a Mac is not at hand.
+
+Every script reads the version from `Cargo.toml` and none of them looks at the
+tag, which is why the version bump and the tag happen in the same step.
 
 ## Why these formats
 
