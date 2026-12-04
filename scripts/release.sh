@@ -1,19 +1,26 @@
 #!/usr/bin/env bash
-# Cut a shotr release from this machine, not from CI:
+# Cut a shotr release on this machine, or on the self-hosted runner here (--from-tag):
 #   clippy + test → version bump → commit + tag → Linux .tar.gz/.deb/.rpm (built in an
 #   Ubuntu 24.04 container) → install-test them on every distro the shared repo serves →
 #   Windows .zip + setup.exe → macOS .dmg (built on the Mac over SSH) → push → GitHub
 #   Release → shared package repo https://pkg.ohmyoops.org (apt + dnf).
 #
-#   scripts/release.sh [patch|minor|major|vX.Y.Z] [--dry-run] [--no-mac] [--no-win] [--no-repo] [-y]
+#   scripts/release.sh [patch|minor|major|vX.Y.Z] [--dry-run] [--tag-only] [--no-mac] [--no-win] [--no-repo] [-y]
+#   scripts/release.sh --from-tag vX.Y.Z [--dry-run] [--no-mac] [--no-win] [--no-repo]
 #
 #   patch (default) 0.1.0 → 0.1.1 · minor → 0.2.0 · major → 1.0.0 · or an explicit vX.Y.Z.
 #   With no tag yet, patch releases the version Cargo.toml already has.
 #   --dry-run  build and check the working tree as it is; no commit, tag, push or upload
+#   --tag-only only bump the version, commit, tag and push (seconds); CI builds and publishes
+#   --from-tag build and publish the existing tag vX.Y.Z; HEAD must be at that tag. The
+#              self-hosted runner runs this from .github/workflows/release.yml on a new v* tag.
 #   --no-mac   skip the macOS .dmg (Mac off, or unreachable)
 #   --no-win   skip the Windows .zip and setup.exe
 #   --no-repo  do not publish the .deb/.rpm to pkg.ohmyoops.org
 #   -y         do not ask for confirmation
+#
+# Everyday release: `scripts/release.sh patch --tag-only` here; the self-hosted runner
+# (label home, on this PC) sees the tag, builds everything and publishes it.
 #
 # Release notes are the "## vX.Y.Z" section of CHANGELOG.md; without one GitHub writes
 # them from the commit list.
@@ -52,20 +59,31 @@ RED='\033[0;31m' GREEN='\033[0;32m' YELLOW='\033[1;33m' CYAN='\033[0;36m' NC='\0
 info() { echo -e "${CYAN}▸${NC} $*"; }
 ok()   { echo -e "${GREEN}✓${NC} $*"; }
 warn() { echo -e "${YELLOW}!${NC} $*"; }
-fail() { echo -e "${RED}✗${NC} $*" >&2; exit 1; }
+fail() {
+  echo -e "${RED}✗${NC} $*" >&2
+  # In CI the job log is all anyone sees: show the end of the build log too.
+  if (( ${FROM_TAG:-0} )) && [[ -f ${LOG:-} ]]; then tail -n 80 "$LOG" >&2; fi
+  exit 1
+}
 
-BUMP=patch DRY=0 NO_MAC=0 NO_WIN=0 NO_REPO=0 YES=0
+BUMP=patch DRY=0 NO_MAC=0 NO_WIN=0 NO_REPO=0 YES=0 TAG_ONLY=0 FROM_TAG=0
 for a in "$@"; do
   case "$a" in
     patch|minor|major|v[0-9]*.[0-9]*.[0-9]*) BUMP=$a ;;
-    --dry-run) DRY=1 ;;
-    --no-mac)  NO_MAC=1 ;;
-    --no-win)  NO_WIN=1 ;;
-    --no-repo) NO_REPO=1 ;;
-    -y)        YES=1 ;;
+    --dry-run)  DRY=1 ;;
+    --tag-only) TAG_ONLY=1 ;;
+    --from-tag) FROM_TAG=1 YES=1 ;;
+    --no-mac)   NO_MAC=1 ;;
+    --no-win)   NO_WIN=1 ;;
+    --no-repo)  NO_REPO=1 ;;
+    -y)         YES=1 ;;
     *) fail "Unknown argument: $a (see the top of scripts/release.sh)" ;;
   esac
 done
+
+(( TAG_ONLY && FROM_TAG )) && fail "--tag-only and --from-tag do not go together"
+(( TAG_ONLY && DRY )) && fail "--tag-only and --dry-run do not go together"
+if (( FROM_TAG )) && [[ $BUMP != v* ]]; then fail "--from-tag needs a tag of the form vX.Y.Z"; fi
 
 cd "$(git rev-parse --show-toplevel)"
 
@@ -73,16 +91,20 @@ cd "$(git rev-parse --show-toplevel)"
 for c in git cargo podman sha256sum curl; do
   command -v "$c" >/dev/null || fail "Missing command: $c"
 done
-if (( ! NO_WIN )); then
+# --tag-only builds nothing here: CI checks what the build needs.
+if (( ! NO_WIN && ! TAG_ONLY )); then
   command -v x86_64-w64-mingw32-gcc >/dev/null || fail "Missing mingw-w64-gcc for the Windows build, or use --no-win"
   command -v zip >/dev/null || fail "Missing zip for the Windows build, or use --no-win"
 fi
-if (( ! NO_MAC )); then
+if (( ! NO_MAC && ! TAG_ONLY )); then
   [[ -n $MAC_HOST ]] || fail "Set MAC_HOST=user@host in ~/.config/shotr/release.env, or use --no-mac"
-  ssh -o BatchMode=yes -o ConnectTimeout=10 "$MAC_HOST" true 2>/dev/null ||
+  if ! ssh -o BatchMode=yes -o ConnectTimeout=10 "$MAC_HOST" true 2>/dev/null; then
+    (( FROM_TAG )) &&
+      fail "Cannot SSH into the Mac ($MAC_HOST): turn the Mac on, then re-run this job (nothing was built or published)"
     fail "Cannot SSH into the Mac ($MAC_HOST), or use --no-mac"
+  fi
 fi
-if (( ! NO_REPO )); then
+if (( ! NO_REPO && ! TAG_ONLY )); then
   [[ -x $VGO_DIR/packaging/publish-repo.sh && -x $VGO_DIR/packaging/sync-r2.sh ]] ||
     fail "vgo's repo scripts are not at $VGO_DIR/packaging (set VGO_DIR), or use --no-repo"
   gpg --list-secret-keys "$(cat "$VGO_DIR/packaging/repo/signing-key.fpr")" >/dev/null 2>&1 ||
@@ -90,9 +112,19 @@ if (( ! NO_REPO )); then
   (( DRY )) || [[ -r ${R2_ENV_FILE:-$HOME/.config/oh-my-oops/r2.env} || -n ${R2_ACCESS_KEY_ID:-} ]] ||
     fail "No R2 keys (~/.config/oh-my-oops/r2.env), or use --no-repo"
 fi
-if (( ! DRY )); then
-  command -v gh >/dev/null || fail "Missing gh (GitHub CLI)"
-  gh auth status >/dev/null 2>&1 || fail "gh is not logged in: gh auth login"
+if (( FROM_TAG )); then
+  # CI checks out the tag itself (detached HEAD): build exactly that commit.
+  [[ $(git rev-parse HEAD) == $(git rev-parse -q --verify "$BUMP^{commit}") ]] ||
+    fail "HEAD is not at tag $BUMP"
+  if (( ! DRY )); then
+    command -v gh >/dev/null || fail "Missing gh (GitHub CLI)"
+    gh auth status >/dev/null 2>&1 || fail "gh is not logged in (CI: set GH_TOKEN)"
+  fi
+elif (( ! DRY )); then
+  if (( ! TAG_ONLY )); then
+    command -v gh >/dev/null || fail "Missing gh (GitHub CLI)"
+    gh auth status >/dev/null 2>&1 || fail "gh is not logged in: gh auth login"
+  fi
   [[ $(git rev-parse --abbrev-ref HEAD) == main ]] || fail "Must be on main"
   if [[ -n $(git status --porcelain --untracked-files=no) ]]; then
     git status --short --untracked-files=no
@@ -105,7 +137,11 @@ fi
 # ── Version ──────────────────────────────────────────────────────────
 APP_VER=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
 LATEST_TAG=$(git tag -l 'v*' --sort=-v:refname | head -1)
-if [[ -z $LATEST_TAG && $BUMP == patch ]]; then
+if (( FROM_TAG )); then
+  NUM=${BUMP#v}
+  [[ $APP_VER == "$NUM" ]] || fail "Tag $BUMP but Cargo.toml says version $APP_VER (the tag must come from --tag-only)"
+  LATEST_TAG=$BUMP
+elif [[ -z $LATEST_TAG && $BUMP == patch ]]; then
   NUM=$APP_VER
 else
   BASE=$(printf '%s\n%s\n' "${LATEST_TAG#v}" "$APP_VER" | grep . | sort -V | tail -1)
@@ -118,7 +154,7 @@ else
   esac
 fi
 NEW=v$NUM
-if (( ! DRY )); then
+if (( ! DRY && ! FROM_TAG )); then
   git rev-parse -q --verify "refs/tags/$NEW" >/dev/null && fail "Tag $NEW already exists"
   [[ -z $(git ls-remote --tags origin "refs/tags/$NEW") ]] || fail "Tag $NEW already exists on origin"
 fi
@@ -130,10 +166,14 @@ echo -e "  ${CYAN}Release plan${NC}$( ((DRY)) && echo ' (dry run, nothing is pub
 echo    "  ─────────────────────────────────────"
 echo -e "  Version:  ${LATEST_TAG:-no tag yet} (Cargo.toml $APP_VER) → ${GREEN}$NEW${NC}"
 echo    "  GitHub:   https://github.com/$REPO/releases/tag/$NEW"
-echo    "  Linux:    .tar.gz .deb .rpm, install-tested on $TEST_DISTROS"
-echo    "  Windows:  $( ((NO_WIN)) && echo skipped || echo '.zip + setup.exe')"
-echo    "  macOS:    $( ((NO_MAC)) && echo skipped || echo ".dmg, built on $MAC_HOST")"
-echo    "  pkg repo: $( ((NO_REPO || DRY)) && echo 'not published' || echo 'https://pkg.ohmyoops.org (apt + dnf)')"
+if (( TAG_ONLY )); then
+  echo  "  Builds:   CI (.github/workflows/release.yml) after the tag is pushed"
+else
+  echo  "  Linux:    .tar.gz .deb .rpm, install-tested on $TEST_DISTROS"
+  echo  "  Windows:  $( ((NO_WIN)) && echo skipped || echo '.zip + setup.exe')"
+  echo  "  macOS:    $( ((NO_MAC)) && echo skipped || echo ".dmg, built on $MAC_HOST")"
+  echo  "  pkg repo: $( ((NO_REPO || DRY)) && echo 'not published' || echo 'https://pkg.ohmyoops.org (apt + dnf)')"
+fi
 echo    "  ─────────────────────────────────────"
 if (( ! YES )); then
   read -rp "Go ahead? (y/N) " r
@@ -145,11 +185,13 @@ rm -rf "$OUT" && mkdir -p "$OUT"
 LOG=$PWD/$OUT/build.log
 : >"$LOG"
 
-# ── Checks ───────────────────────────────────────────────────────────
-info "cargo clippy + cargo test…"
-{ cargo clippy --all-targets -- -D warnings && cargo test --release; } >>"$LOG" 2>&1 ||
-  fail "clippy or tests failed, see $LOG"
-ok "Zero warnings, tests pass"
+# ── Checks (--tag-only leaves them to CI) ────────────────────────────
+if (( ! TAG_ONLY )); then
+  info "cargo clippy + cargo test…"
+  { cargo clippy --all-targets -- -D warnings && cargo test --release; } >>"$LOG" 2>&1 ||
+    fail "clippy or tests failed, see $LOG"
+  ok "Zero warnings, tests pass"
+fi
 
 # ── Bump, commit, tag (undone if anything fails before the push) ─────
 PUSHED=0 TAGGED=0 COMMITTED=0
@@ -161,7 +203,9 @@ rollback() {
 }
 trap rollback EXIT
 
-if (( ! DRY )); then
+if (( FROM_TAG )); then
+  REF=$NEW   # the tag CI checked out, already pushed
+elif (( ! DRY )); then
   if [[ $NUM != "$APP_VER" ]]; then
     sed -i "0,/^version = \".*\"/s//version = \"$NUM\"/" Cargo.toml
     # Only the shotr entry: the lock file holds hundreds of other `version =` lines.
@@ -182,6 +226,18 @@ else
   GIT_INDEX_FILE=$IDX git add -A
   REF=$(GIT_INDEX_FILE=$IDX git write-tree)
   rm -f "$IDX"
+fi
+
+if (( TAG_ONLY )); then
+  info "Pushing main + tag $NEW…"
+  git push -q origin main
+  git push -q origin "$NEW"
+  PUSHED=1
+  trap - EXIT
+  echo
+  ok "Pushed tag $NEW. CI builds and publishes it:"
+  echo "  https://github.com/$REPO/actions/workflows/release.yml"
+  exit 0
 fi
 
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/shotr-release.XXXXXX")
@@ -293,10 +349,12 @@ if (( DRY )); then
 fi
 
 # ── Push + GitHub Release ────────────────────────────────────────────
-info "Pushing main + tag $NEW…"
-git push -q origin main
-git push -q origin "$NEW"
-PUSHED=1
+if (( ! FROM_TAG )); then
+  info "Pushing main + tag $NEW…"
+  git push -q origin main
+  git push -q origin "$NEW"
+  PUSHED=1
+fi
 trap - EXIT
 
 NOTES=$WORK/notes.md
